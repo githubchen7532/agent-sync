@@ -601,9 +601,9 @@ class SyncStore:
                     continue
         return out
 
-    def refresh_session_note(self, agent: str, session_id: str):
+    def refresh_session_note(self, agent: str, session_id: str, fork_parents: Optional[Dict[str, str]] = None):
         """Render one Obsidian Markdown archive note for (agent, session_id)."""
-        rows = self.conn.execute(
+        raw_rows = self.conn.execute(
             """
             SELECT ts, device, agent, session_id, project_key, role, text
             FROM events
@@ -612,8 +612,16 @@ class SyncStore:
             """,
             (agent, session_id),
         ).fetchall()
-        if not rows:
+        if not raw_rows:
             return
+        rows = []
+        seen_turns = set()
+        for r in raw_rows:
+            sig = (r["ts"], r["role"], r["text"][:200])
+            if sig in seen_turns:
+                continue
+            seen_turns.add(sig)
+            rows.append(r)
         first = rows[0]
         last = rows[-1]
         date_prefix = first["ts"][:10] if len(first["ts"]) >= 10 else "unknown-date"
@@ -632,8 +640,15 @@ class SyncStore:
             title = session_id[:12]
         safe_title = re.sub(r'[\\/:*?"<>|\r\n\t#\[\]^|]+', " ", title)
         safe_title = re.sub(r"\s+", " ", safe_title).strip(" ._-")[:48] or "untitled"
+        forked_from = ""
+        if agent == "codex":
+            if fork_parents is None:
+                from .parsers import codex_fork_parents
+                fork_parents = codex_fork_parents()
+            forked_from = fork_parents.get(session_id, "")
+        branch_tag = "[分支] " if forked_from else ""
         agent_dir = self.vault_dir / "sessions" / agent
-        note_path = agent_dir / f"{date_prefix} {safe_title} [{short_sid}].md"
+        note_path = agent_dir / f"{date_prefix} {branch_tag}{safe_title} [{short_sid}].md"
         if agent_dir.is_dir():
             for existing in agent_dir.glob("*.md"):
                 if existing == note_path:
@@ -651,25 +666,32 @@ class SyncStore:
             f"device: {first['device']}",
             f"project_key: {last['project_key']}",
             f"session_id: {session_id}",
+        ]
+        if forked_from:
+            lines.append(f"forked_from: {forked_from}")
+        lines += [
             f"started_at: {first['ts']}",
             f"updated_at: {last['ts']}",
             f"messages: {len(rows)}",
             "---",
             "",
-            f"# {title}",
+            f"# {branch_tag}{title}",
             "",
-            f"- Agent: `{agent}` @ `{first['device']}` | Project: `{last['project_key']}` | Date: `{date_prefix}`",
+            f"- Agent: `{agent}` @ `{first['device']}` | Project: `{last['project_key']}` | Date: `{date_prefix}`"
+            + (f" | Forked from: `{forked_from}`" if forked_from else ""),
             "",
         ]
         lines.extend(self._render_turns_markdown(rows, max_chars=MAX_TEXT_CHARS))
         _atomic_write(note_path, "\n".join(lines).rstrip() + "\n")
 
     def rebuild_vault(self) -> int:
+        from .parsers import codex_fork_parents
+        fork_parents = codex_fork_parents()
         sessions = self.conn.execute(
             "SELECT DISTINCT agent, session_id FROM events"
         ).fetchall()
         for row in sessions:
-            self.refresh_session_note(row["agent"], row["session_id"])
+            self.refresh_session_note(row["agent"], row["session_id"], fork_parents=fork_parents)
         projects = self.conn.execute(
             "SELECT DISTINCT project_key FROM events WHERE project_key != 'global'"
         ).fetchall()

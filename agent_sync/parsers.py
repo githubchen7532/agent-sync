@@ -264,6 +264,73 @@ def parse_antigravity_line(
     return None
 
 
+_CODEX_META_CACHE: Dict[str, Tuple[float, int, str, Optional[str], bool]] = {}
+
+
+def peek_codex_meta(path: Path) -> Tuple[str, Optional[str], bool]:
+    """Return (thread_id, forked_from_id, is_subagent) from the first line of a Codex rollout."""
+    fallback = path.name[:-len(".jsonl.zst")] if path.name.endswith(".jsonl.zst") else path.stem
+    try:
+        st = path.stat()
+    except OSError:
+        return fallback, None, False
+    key = str(path)
+    cached = _CODEX_META_CACHE.get(key)
+    if cached and cached[0] == st.st_mtime and cached[1] == st.st_size:
+        return cached[2], cached[3], cached[4]
+
+    first = ""
+    try:
+        if path.suffix == ".zst":
+            for line in _iter_zst_lines(path):
+                first = line
+                break
+        else:
+            with path.open("r", encoding="utf-8", errors="replace") as fh:
+                first = fh.readline()
+    except OSError:
+        return fallback, None, False
+
+    thread_id = fallback
+    forked_from: Optional[str] = None
+    is_subagent = False
+    try:
+        obj = json.loads(first)
+        if isinstance(obj, dict) and obj.get("type") == "session_meta":
+            pl = obj.get("payload")
+            if isinstance(pl, dict):
+                src = pl.get("source")
+                if isinstance(src, dict) and "subagent" in src:
+                    is_subagent = True
+                tid = pl.get("id") or pl.get("session_id")
+                if isinstance(tid, str) and tid.strip():
+                    thread_id = tid.strip()
+                ff = pl.get("forked_from_id")
+                if isinstance(ff, str) and ff.strip():
+                    forked_from = ff.strip()
+    except ValueError:
+        pass
+
+    _CODEX_META_CACHE[key] = (st.st_mtime, st.st_size, thread_id, forked_from, is_subagent)
+    return thread_id, forked_from, is_subagent
+
+
+def codex_fork_parents() -> Dict[str, str]:
+    """Return {thread_id: forked_from_id} for all user-forked Codex threads."""
+    out: Dict[str, str] = {}
+    for codex_dir in (CODEX_SESSIONS_DIR, CODEX_ARCHIVED_DIR):
+        if not codex_dir.is_dir():
+            continue
+        for pat in ("*.jsonl", "*.jsonl.zst"):
+            for path in codex_dir.rglob(pat):
+                if not path.is_file():
+                    continue
+                tid, ff, is_sub = peek_codex_meta(path)
+                if not is_sub and ff:
+                    out[tid] = ff
+    return out
+
+
 def discover_sources() -> List[Tuple[str, Path, str, str]]:
     """Return list of (kind, file_path, session_id, extra_mode)."""
     sources: List[Tuple[str, Path, str, str]] = []
@@ -284,16 +351,18 @@ def discover_sources() -> List[Tuple[str, Path, str, str]]:
             if path.is_file() and "subagents" not in path.parts:
                 sources.append(("claude-host", path, path.stem, "host"))
 
-    # 2. Codex sessions (live, archived, and zstd-compressed historical rollouts)
+    # 2. Codex sessions (live, archived, and zstd-compressed historical rollouts;
+    # skip internal subagents, merge paginated windows by real thread_id)
     for codex_dir in (CODEX_SESSIONS_DIR, CODEX_ARCHIVED_DIR):
         if codex_dir.is_dir():
-            for path in codex_dir.rglob("*.jsonl"):
-                if path.is_file():
-                    sources.append(("codex", path, path.stem, ""))
-            for path in codex_dir.rglob("*.jsonl.zst"):
-                if path.is_file():
-                    sid = path.name[:-len(".jsonl.zst")]
-                    sources.append(("codex", path, sid, ""))
+            for pat in ("*.jsonl", "*.jsonl.zst"):
+                for path in codex_dir.rglob(pat):
+                    if not path.is_file():
+                        continue
+                    tid, ff, is_sub = peek_codex_meta(path)
+                    if is_sub:
+                        continue
+                    sources.append(("codex", path, tid, ff or ""))
 
     # 3. Antigravity transcripts
     if ANTIGRAVITY_BRAIN_DIR.is_dir():
