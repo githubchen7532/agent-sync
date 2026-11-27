@@ -11,6 +11,7 @@ ISO_ROOT = HOME / ".local/share/claude-desktop-isolation"
 HOST_CLAUDE_PROJECTS = HOME / ".claude/projects"
 CLAUDE_GUARD_DIR = HOME / ".claude-guard"
 CODEX_SESSIONS_DIR = HOME / ".codex/sessions"
+CODEX_ARCHIVED_DIR = HOME / ".codex/archived_sessions"
 ANTIGRAVITY_BRAIN_DIR = HOME / ".gemini/antigravity-cli/brain"
 
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
@@ -283,11 +284,16 @@ def discover_sources() -> List[Tuple[str, Path, str, str]]:
             if path.is_file() and "subagents" not in path.parts:
                 sources.append(("claude-host", path, path.stem, "host"))
 
-    # 2. Codex sessions
-    if CODEX_SESSIONS_DIR.is_dir():
-        for path in CODEX_SESSIONS_DIR.rglob("*.jsonl"):
-            if path.is_file():
-                sources.append(("codex", path, path.stem, ""))
+    # 2. Codex sessions (live, archived, and zstd-compressed historical rollouts)
+    for codex_dir in (CODEX_SESSIONS_DIR, CODEX_ARCHIVED_DIR):
+        if codex_dir.is_dir():
+            for path in codex_dir.rglob("*.jsonl"):
+                if path.is_file():
+                    sources.append(("codex", path, path.stem, ""))
+            for path in codex_dir.rglob("*.jsonl.zst"):
+                if path.is_file():
+                    sid = path.name[:-len(".jsonl.zst")]
+                    sources.append(("codex", path, sid, ""))
 
     # 3. Antigravity transcripts
     if ANTIGRAVITY_BRAIN_DIR.is_dir():
@@ -299,6 +305,35 @@ def discover_sources() -> List[Tuple[str, Path, str, str]]:
                 sources.append(("antigravity", tpath, conv_dir.name, ""))
 
     return sources
+
+
+def _iter_zst_lines(path: Path):
+    try:
+        import io
+        import zstandard as zstd
+
+        dctx = zstd.ZstdDecompressor()
+        with path.open("rb") as fh, dctx.stream_reader(fh) as reader:
+            text_stream = io.TextIOWrapper(reader, encoding="utf-8", errors="replace")
+            for line in text_stream:
+                yield line
+        return
+    except Exception:
+        pass
+    import shutil
+    import subprocess
+
+    zstdcat = shutil.which("zstdcat")
+    if not zstdcat:
+        return
+    proc = subprocess.Popen([zstdcat, str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    assert proc.stdout is not None
+    try:
+        for raw in proc.stdout:
+            yield raw.decode("utf-8", errors="replace")
+    finally:
+        proc.stdout.close()
+        proc.wait()
 
 
 def parse_file_incremental(
@@ -321,6 +356,24 @@ def parse_file_incremental(
         line_no = 0
     if st.st_size == offset:
         return messages, offset, line_no
+
+    if path.suffix == ".zst":
+        zst_line = 0
+        for line in _iter_zst_lines(path):
+            zst_line += 1
+            if zst_line <= line_no:
+                continue
+            try:
+                obj = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            if kind == "codex":
+                msg = parse_codex_line(obj, session_id, str(path), zst_line, st.st_mtime, session_cwds)
+                if msg is not None:
+                    messages.append(msg)
+        return messages, st.st_size, zst_line
 
     with path.open("rb") as fh:
         fh.seek(offset)
