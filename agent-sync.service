@@ -1,0 +1,19 @@
+[Unit]
+Description=Cross-agent and cross-device real-time session sync daemon
+After=network-online.target
+
+[Service]
+Type=simple
+ExecStart=/home/universe/.local/bin/agent-sync run
+Restart=always
+RestartSec=3
+Environment=HOME=/home/universe
+Environment=PATH=/home/universe/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=http_proxy=http://127.0.0.1:7890
+Environment=https_proxy=http://127.0.0.1:7890
+Environment=HTTP_PROXY=http://127.0.0.1:7890
+Environment=HTTPS_PROXY=http://127.0.0.1:7890
+Environment=NO_PROXY=localhost,127.0.0.1,::1
+
+[Install]
+WantedBy=default.target

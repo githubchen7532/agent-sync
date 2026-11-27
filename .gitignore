@@ -1,0 +1,5 @@
+__pycache__/
+*.py[cod]
+.agent-sync/
+run_daemon.pyw
+.pytest_cache/
