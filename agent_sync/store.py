@@ -583,6 +583,24 @@ class SyncStore:
             except OSError:
                 continue
 
+    def _load_session_titles(self) -> Dict[Tuple[str, str], str]:
+        out: Dict[Tuple[str, str], str] = {}
+        for dev_dir in self.events_dir.iterdir():
+            if not dev_dir.is_dir() or dev_dir.name.startswith(".") or dev_dir.name == "memory":
+                continue
+            meta = dev_dir / "meta" / "sessions.jsonl"
+            if not meta.is_file():
+                continue
+            for line in meta.read_text(encoding="utf-8", errors="replace").splitlines():
+                try:
+                    rec = json.loads(line)
+                    a, sid, title = rec.get("agent"), rec.get("session_id"), rec.get("title")
+                    if a and sid and title:
+                        out[(a, sid)] = str(title).strip()
+                except ValueError:
+                    continue
+        return out
+
     def refresh_session_note(self, agent: str, session_id: str):
         """Render one Obsidian Markdown archive note for (agent, session_id)."""
         rows = self.conn.execute(
@@ -600,10 +618,35 @@ class SyncStore:
         last = rows[-1]
         date_prefix = first["ts"][:10] if len(first["ts"]) >= 10 else "unknown-date"
         safe_sid = re.sub(r"[^A-Za-z0-9._-]+", "-", session_id)[:24]
-        safe_dev = re.sub(r"[^A-Za-z0-9._-]+", "-", first["device"])[:24]
-        note_path = self.vault_dir / "sessions" / agent / f"{date_prefix}_{safe_dev}_{safe_sid}.md"
+        short_sid = re.sub(r"[^A-Za-z0-9]+", "", session_id)[-8:] or safe_sid[:8]
+        titles = self._load_session_titles()
+        title = titles.get((agent, session_id), "")
+        if not title:
+            for r in rows:
+                if r["role"] == "user":
+                    first_line = next((ln.strip() for ln in r["text"].splitlines() if ln.strip()), "")
+                    if first_line and first_line not in ("接力", "继续", "继续刚才的"):
+                        title = first_line[:48]
+                        break
+        if not title:
+            title = session_id[:12]
+        safe_title = re.sub(r'[\\/:*?"<>|\r\n\t#\[\]^|]+', " ", title)
+        safe_title = re.sub(r"\s+", " ", safe_title).strip(" ._-")[:48] or "untitled"
+        agent_dir = self.vault_dir / "sessions" / agent
+        note_path = agent_dir / f"{date_prefix} {safe_title} [{short_sid}].md"
+        if agent_dir.is_dir():
+            for existing in agent_dir.glob("*.md"):
+                if existing == note_path:
+                    continue
+                if f"[{short_sid}].md" in existing.name or f"_{safe_sid}.md" in existing.name:
+                    try:
+                        existing.unlink()
+                    except OSError:
+                        pass
+        yaml_title = title.replace('"', '\\"')
         lines = [
             "---",
+            f'title: "{yaml_title}"',
             f"agent: {agent}",
             f"device: {first['device']}",
             f"project_key: {last['project_key']}",
@@ -613,7 +656,9 @@ class SyncStore:
             f"messages: {len(rows)}",
             "---",
             "",
-            f"# Session `{agent}` — `{last['project_key']}` ({date_prefix})",
+            f"# {title}",
+            "",
+            f"- Agent: `{agent}` @ `{first['device']}` | Project: `{last['project_key']}` | Date: `{date_prefix}`",
             "",
         ]
         lines.extend(self._render_turns_markdown(rows, max_chars=MAX_TEXT_CHARS))
