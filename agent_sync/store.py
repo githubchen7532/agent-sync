@@ -1,4 +1,4 @@
-"""Conflict-free per-device JSONL event log + SQLite FTS5 + Obsidian Vault + Handoff projections."""
+"""Conflict-free per-device JSONL event log + SQLite FTS5 + Obsidian Vault + Thread Handoff projections."""
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -14,6 +14,13 @@ from typing import Dict, Iterable, List, Optional, Set, Tuple
 from .git_sync import _git_bin, _popen_kwargs
 from .parsers import RawMessage
 from .redactor import redact_text
+from .stitcher import (
+    load_agy_custom_titles,
+    load_claude_custom_titles,
+    load_codex_index_titles,
+    sync_codex_thread_name,
+)
+from .threads import Thread, ThreadError, ThreadStore, extract_thread_tag
 
 HOME = Path.home().resolve()
 DATA_DIR = HOME / ".local/share/agent-sync"
@@ -34,8 +41,44 @@ EXCLUDED_PROJECT_DIRS = {
     Path("/opt"),
 }
 
+NOISE_HOME_TOPDIRS = {
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".config",
+    ".local",
+    ".claude",
+    ".codex",
+    ".gemini",
+    ".cache",
+    ".claude-guard",
+    ".npm",
+    ".cargo",
+    ".rustup",
+    ".vscode",
+    "下载",
+    "音乐",
+    "桌面",
+    "文档",
+    "图片",
+    "视频",
+    "模板",
+    "公共",
+    "Downloads",
+    "Music",
+    "Desktop",
+    "Documents",
+    "Pictures",
+    "Videos",
+    "snap",
+    "claude-merge-backups",
+}
+
 GIT_URL_RE = re.compile(
     r"^(?:git@([^:]+):|https?://(?:[^@]+@)?([^/]+)/|ssh://(?:[^@]+@)?([^/:]+)(?::\d+)?/)(.+?)(?:\.git)?/?$"
+)
+HOME_PATH_EXTRACT_RE = re.compile(
+    r"(?:/home/[^/\s\"'`<>|()]+|~/)/?([^\s\"'`<>|():,;]+)"
 )
 
 
@@ -65,11 +108,39 @@ def _is_valid_project_dir(path: Path) -> bool:
         return False
     if resolved in HOME.parents:
         return False
-    for forbidden in (".ssh", ".gnupg", ".aws", ".config", ".local", ".claude", ".codex", ".gemini", ".cache"):
+    for forbidden in NOISE_HOME_TOPDIRS:
         fdir = HOME / forbidden
         if resolved == fdir or resolved.is_relative_to(fdir):
             return False
     return True
+
+
+def _format_workspace_display(path_str: str) -> str:
+    try:
+        resolved = Path(path_str).expanduser().resolve()
+    except OSError:
+        return path_str
+    try:
+        rel = resolved.relative_to(HOME)
+        return f"~/{rel.as_posix()}" if str(rel) != "." else "~"
+    except ValueError:
+        return str(resolved)
+
+
+def _git_toplevel_cached(path: Path, cache: Dict[str, Optional[str]]) -> Optional[str]:
+    key = str(path)
+    if key in cache:
+        return cache[key]
+    git_cmd = _git_bin()
+    res = subprocess.run(
+        [git_cmd, "-C", key, "rev-parse", "--show-toplevel"],
+        capture_output=True,
+        text=True,
+        **_popen_kwargs(),
+    )
+    out = str(Path(res.stdout.strip()).resolve()) if res.returncode == 0 and res.stdout.strip() else None
+    cache[key] = out
+    return out
 
 
 def canonical_project_key(cwd: Optional[str]) -> Tuple[str, Optional[str]]:
@@ -143,11 +214,45 @@ def _ensure_symlink(link_path: Path, target_path: Path):
             _atomic_write(link_path, target_path.read_text(encoding="utf-8"))
 
 
+def _safe_filename(title: str, max_len: int = 48) -> str:
+    safe = re.sub(r'[\\/:*?"<>|\r\n\t#\[\]^|]+', " ", title or "")
+    safe = re.sub(r"\s+", " ", safe).strip(" ._-")[:max_len]
+    return safe or "untitled"
+
+
+def _norm_turn_sig(text: str) -> str:
+    return re.sub(r"\s+", " ", (text or "").strip()).casefold()[:160]
+
+
+def deduplicate_thread_rows(rows: List[dict]) -> List[dict]:
+    """Remove exact same-session duplicates and cross-agent Codex-import overlap turns."""
+    out: List[dict] = []
+    seen_exact = set()
+    # Track (role, norm_160) -> set of agents that already emitted it
+    seen_cross: Dict[Tuple[str, str], Set[str]] = {}
+    for r in rows:
+        exact_sig = (r["agent"], r["session_id"], r["ts"], r["role"], r["text"][:200])
+        if exact_sig in seen_exact:
+            continue
+        seen_exact.add(exact_sig)
+
+        norm = _norm_turn_sig(r["text"])
+        cross_key = (r["role"], norm)
+        prev_agents = seen_cross.get(cross_key)
+        # Skip cross-agent duplicate copy when text is substantive (>= 16 chars)
+        if len(norm) >= 16 and prev_agents and r["agent"] not in prev_agents:
+            continue
+        seen_cross.setdefault(cross_key, set()).add(r["agent"])
+        out.append(r)
+    return out
+
+
 class SyncStore:
     def __init__(self, data_dir: Path = DATA_DIR, device_id: Optional[str] = None):
         self.data_dir = Path(data_dir)
         self.events_dir = self.data_dir / "events"
         self.memory_dir = self.events_dir / "memory"
+        self.threads_dir = self.events_dir / "threads"
         self.vault_dir = self.data_dir / "vault"
         self.latest_context_path = self.data_dir / "latest-context.md"
         self.db_path = self.data_dir / "index.db"
@@ -155,7 +260,10 @@ class SyncStore:
         self.data_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.events_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.memory_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.threads_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         self.vault_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        self.threads = ThreadStore(self.threads_dir, device_id=self.device_id)
+        self._git_root_cache: Dict[str, Optional[str]] = {}
         self._init_vault_skeleton()
         self.conn = sqlite3.connect(str(self.db_path), timeout=15)
         self.conn.row_factory = sqlite3.Row
@@ -173,19 +281,9 @@ class SyncStore:
                 "Record stable cross-project preferences, environment notes, and reusable decisions here.\n",
                 encoding="utf-8",
             )
-        _ensure_symlink(self.vault_dir / "global/MEMORY.md", global_mem)
-        _ensure_symlink(self.vault_dir / "latest-context.md", self.latest_context_path)
-        readme = self.vault_dir / "README.md"
-        if not readme.exists():
-            readme.write_text(
-                "# Agent Knowledge Vault (Obsidian Compatible)\n\n"
-                "- `latest-context.md`: Most recent cross-agent conversation for instant handoff (`接力`).\n"
-                "- `global/MEMORY.md`: Curated global long-term memory (synced across devices via Git).\n"
-                "- `projects/<project>/MEMORY.md`: Per-project long-term memory (also mirrored to `<project>/.agent-sync/MEMORY.md`).\n"
-                "- `projects/<project>/live-context.md`: Latest cross-agent turns for each project.\n"
-                "- `sessions/<agent>/`: Full per-session Markdown archives.\n",
-                encoding="utf-8",
-            )
+        _ensure_symlink(self.vault_dir / "memory/MEMORY.md", global_mem)
+        (self.vault_dir / "threads").mkdir(parents=True, exist_ok=True)
+        (self.vault_dir / "sessions").mkdir(parents=True, exist_ok=True)
 
     def _init_schema(self):
         self.conn.executescript(
@@ -388,7 +486,7 @@ class SyncStore:
         touched_projects: Set[str] = set()
         touched_sessions: Set[Tuple[str, str]] = set()
         for dev_dir in sorted(self.events_dir.iterdir()):
-            if not dev_dir.is_dir() or dev_dir.name.startswith(".") or dev_dir.name == "memory":
+            if not dev_dir.is_dir() or dev_dir.name.startswith(".") or dev_dir.name in ("memory", "threads"):
                 continue
             for jsonl in sorted(dev_dir.glob("*.jsonl")):
                 offset, line_no = self.get_cursor(jsonl)
@@ -425,6 +523,116 @@ class SyncStore:
             self.conn.commit()
         return added, sorted(touched_projects), sorted(touched_sessions)
 
+    def extract_session_workspaces(self, agent: str, session_id: str) -> List[str]:
+        """Collect all real local workspaces/git repos touched by (agent, session_id)."""
+        found: List[str] = []
+        seen: Set[str] = set()
+
+        def _add_path(p: Path):
+            if not _is_valid_project_dir(p):
+                return
+            resolved = p.resolve()
+            top = _git_toplevel_cached(resolved, self._git_root_cache)
+            target = Path(top) if top and _is_valid_project_dir(Path(top)) else resolved
+            disp = _format_workspace_display(str(target))
+            if disp not in seen:
+                seen.add(disp)
+                found.append(disp)
+
+        # 1. Recorded session cwd
+        row = self.conn.execute(
+            "SELECT cwd FROM session_workspaces WHERE agent = ? AND session_id = ?",
+            (agent, session_id),
+        ).fetchone()
+        if row and row["cwd"]:
+            _add_path(Path(row["cwd"]))
+
+        # 2. Project keys registered on events of this session
+        pk_rows = self.conn.execute(
+            "SELECT DISTINCT project_key FROM events WHERE agent = ? AND session_id = ? AND project_key != 'global'",
+            (agent, session_id),
+        ).fetchall()
+        for pr in pk_rows:
+            for lp in self.project_paths_for(pr["project_key"]):
+                _add_path(lp)
+
+        # 3. Real directories / git repos mentioned in conversation text
+        text_rows = self.conn.execute(
+            "SELECT text FROM events WHERE agent = ? AND session_id = ? ORDER BY ts ASC LIMIT 200",
+            (agent, session_id),
+        ).fetchall()
+        for tr in text_rows:
+            txt = tr["text"]
+            for m in HOME_PATH_EXTRACT_RE.finditer(txt):
+                rel_raw = m.group(1).strip().rstrip(".,;:!?`'\"）)]}")
+                if not rel_raw:
+                    continue
+                parts = [seg for seg in rel_raw.split("/") if seg]
+                if not parts or parts[0] in NOISE_HOME_TOPDIRS or parts[0].startswith("."):
+                    continue
+                # Check deepest valid candidate up to 3 levels under HOME (to catch git subrepos)
+                for depth in range(min(3, len(parts)), 0, -1):
+                    cand = HOME.joinpath(*parts[:depth])
+                    try:
+                        if cand.is_dir():
+                            _add_path(cand)
+                            break
+                    except OSError:
+                        continue
+            if len(found) >= 8:
+                break
+
+        return found[:8]
+
+    def process_thread_tags(self, sessions_to_check: Iterable[Tuple[str, str]]) -> List[str]:
+        """Inspect recent messages for `〔thread: t-...〕` handoff tags and auto-bind to Thread."""
+        touched_tids: Set[str] = set()
+        for agent, sid in sessions_to_check:
+            rows = self.conn.execute(
+                """
+                SELECT ts, device, text FROM events
+                WHERE agent = ? AND session_id = ?
+                ORDER BY ts ASC
+                LIMIT 10
+                """,
+                (agent, sid),
+            ).fetchall()
+            for r in rows:
+                tid = extract_thread_tag(r["text"])
+                if not tid:
+                    continue
+                try:
+                    t = self.threads.get(tid)
+                except ThreadError:
+                    continue
+                owner = self.threads.find_by_native(agent, sid)
+                if owner is None:
+                    self.threads.bind_native(
+                        t.id,
+                        agent,
+                        sid,
+                        device=r["device"],
+                        reason="handoff_tag",
+                        confidence="high",
+                        bound_at=r["ts"],
+                        touch=True,
+                    )
+                    wss = self.extract_session_workspaces(agent, sid)
+                    if wss:
+                        self.threads.add_workspaces(t.id, wss)
+                    if agent == "codex":
+                        sync_codex_thread_name(sid, t.name)
+                    touched_tids.add(t.id)
+                elif owner.id != t.id:
+                    # Merge a freshly auto-created single-session thread into the tagged thread
+                    if owner.session_count() == 1:
+                        self.threads.merge(t.id, [owner.id], reason="handoff_tag", confidence="high")
+                        if agent == "codex":
+                            sync_codex_thread_name(sid, t.name)
+                        touched_tids.add(t.id)
+                break
+        return sorted(touched_tids)
+
     def project_paths_for(self, project_key: str) -> List[Path]:
         rows = self.conn.execute(
             "SELECT local_path FROM project_registry WHERE project_key = ?",
@@ -456,25 +664,200 @@ class SyncStore:
         if project_key and project_key != "global":
             self.refresh_project_context(project_key)
         elif os.name == "nt":
-            _ensure_symlink(self.vault_dir / "global/MEMORY.md", mem_file)
+            _ensure_symlink(self.vault_dir / "memory/MEMORY.md", mem_file)
         return mem_file
 
-    def _render_turns_markdown(self, rows, max_chars: int = MAX_LIVE_ITEM_CHARS) -> List[str]:
+    def _render_turns_markdown(
+        self,
+        rows,
+        max_chars: int = MAX_LIVE_ITEM_CHARS,
+        show_agent_switches: bool = False,
+    ) -> List[str]:
         lines: List[str] = []
+        prev_agent: Optional[str] = None
         for r in rows:
+            curr_agent = r["agent"]
+            if show_agent_switches and prev_agent is not None and curr_agent != prev_agent:
+                lines.extend([
+                    "---",
+                    "",
+                    f"> 🔄 **切换 Agent**：`{prev_agent}` → `{curr_agent}` ({r['ts']})",
+                    "",
+                ])
+            prev_agent = curr_agent
             role_label = "User" if r["role"] == "user" else "Assistant"
             body = r["text"].strip()
             if len(body) > max_chars:
                 body = body[:max_chars] + "\n... [truncated]"
-            lines.append(f"### [{r['ts']}] `{r['agent']}` @ `{r['device']}` — **{role_label}**")
+            lines.append(f"### [{r['ts']}] `{curr_agent}` @ `{r['device']}` — **{role_label}**")
             lines.append("")
             lines.append(body)
             lines.append("")
         return lines
 
+    def _fetch_thread_events(self, thread: Thread, limit: Optional[int] = None) -> List[dict]:
+        pairs = thread.all_native_pairs()
+        if not pairs:
+            return []
+        clauses = " OR ".join("(agent = ? AND session_id = ?)" for _ in pairs)
+        params: list = []
+        for ag, sid in pairs:
+            params.extend([ag, sid])
+        sql = f"SELECT ts, device, agent, session_id, project_key, role, text FROM events WHERE {clauses} ORDER BY ts ASC"
+        raw = [dict(r) for r in self.conn.execute(sql, params).fetchall()]
+        deduped = deduplicate_thread_rows(raw)
+        if limit is not None and len(deduped) > limit:
+            return deduped[-limit:]
+        return deduped
+
+    def _is_composite_thread(self, thread: Thread, children_map: Dict[str, List[Thread]]) -> bool:
+        return (
+            thread.session_count() >= 2
+            or bool(thread.parent_thread_id)
+            or bool(children_map.get(thread.id))
+        )
+
+    def _thread_note_stem(self, thread: Thread, date_prefix: Optional[str] = None) -> str:
+        dp = date_prefix or (thread.updated_at[:10] if len(thread.updated_at) >= 10 else "unknown-date")
+        return f"{dp} {_safe_filename(thread.name)} [{thread.id}]"
+
+    def refresh_thread_note(
+        self,
+        thread: Thread,
+        children_map: Optional[Dict[str, List[Thread]]] = None,
+        all_threads_by_id: Optional[Dict[str, Thread]] = None,
+    ) -> Optional[str]:
+        """Render one unified Markdown note in `vault/threads/` ONLY for composite/forked Threads."""
+        if children_map is None:
+            children_map = self.threads.children_map()
+        threads_dir = self.vault_dir / "threads"
+        threads_dir.mkdir(parents=True, exist_ok=True)
+
+        def _cleanup_old(keep: Optional[Path] = None):
+            for existing in threads_dir.glob("*.md"):
+                if keep is not None and existing == keep:
+                    continue
+                if f"[{thread.id}].md" in existing.name:
+                    try:
+                        existing.unlink()
+                    except OSError:
+                        pass
+
+        if not self._is_composite_thread(thread, children_map):
+            _cleanup_old(None)
+            return None
+
+        rows = self._fetch_thread_events(thread)
+        if not rows:
+            _cleanup_old(None)
+            return None
+
+        first = rows[0]
+        last = rows[-1]
+        date_prefix = last["ts"][:10] if len(last["ts"]) >= 10 else thread.updated_at[:10]
+        stem = self._thread_note_stem(thread, date_prefix=date_prefix)
+        note_path = threads_dir / f"{stem}.md"
+        _cleanup_old(note_path)
+
+        # Aggregate workspaces across all bound sessions
+        workspaces: List[str] = list(thread.workspaces)
+        for ag, sid in thread.all_native_pairs():
+            for w in self.extract_session_workspaces(ag, sid):
+                if w not in workspaces:
+                    workspaces.append(w)
+        if workspaces != thread.workspaces:
+            self.threads.add_workspaces(thread.id, workspaces)
+
+        # Build stage timeline summary
+        stages: List[str] = []
+        stage_agent = None
+        stage_start = None
+        for r in rows:
+            if r["agent"] != stage_agent:
+                stage_agent = r["agent"]
+                stage_start = r["ts"][:10]
+                stages.append(f"`{stage_agent}` ({stage_start})")
+
+        # Build parent/child wikilinks
+        by_id = all_threads_by_id or {t.id: t for t in self.threads.list(include_archived=True)}
+        parent_link = ""
+        if thread.parent_thread_id and thread.parent_thread_id in by_id:
+            pt = by_id[thread.parent_thread_id]
+            p_rows = self._fetch_thread_events(pt, limit=1)
+            p_dp = p_rows[-1]["ts"][:10] if p_rows else pt.updated_at[:10]
+            parent_link = f"[[{self._thread_note_stem(pt, p_dp)}|{pt.name}]]"
+
+        child_links: List[str] = []
+        for ch in children_map.get(thread.id, []):
+            c_rows = self._fetch_thread_events(ch, limit=1)
+            c_dp = c_rows[-1]["ts"][:10] if c_rows else ch.updated_at[:10]
+            child_links.append(f"[[{self._thread_note_stem(ch, c_dp)}|{ch.name}]]")
+
+        yaml_title = thread.name.replace('"', '\\"')
+        agents_ordered = list(dict.fromkeys(r["agent"] for r in rows))
+        lines = [
+            "---",
+            f'title: "{yaml_title}"',
+            f"thread_id: {thread.id}",
+            f"agents: [{', '.join(agents_ordered)}]",
+            f"sessions_count: {thread.session_count()}",
+        ]
+        if workspaces:
+            lines.append("workspaces:")
+            for w in workspaces:
+                lines.append(f'  - "{w}"')
+        if parent_link:
+            lines.append(f'parent_thread: "{parent_link}"')
+        if child_links:
+            lines.append("child_threads:")
+            for cl in child_links:
+                lines.append(f'  - "{cl}"')
+        lines += [
+            f"started_at: {first['ts']}",
+            f"updated_at: {last['ts']}",
+            f"messages: {len(rows)}",
+            "---",
+            "",
+            f"# {thread.name}",
+            "",
+            f"> **Thread ID**：`{thread.id}` · **跨越 Agent**：`{' → '.join(agents_ordered)}` · **总消息**：{len(rows)} 条",
+        ]
+        if workspaces:
+            ws_str = " · ".join(f"`{w}`" for w in workspaces)
+            lines.append(f"> **涉及工作空间**：{ws_str}")
+        if stages:
+            lines.append(f"> **阶段时间轴**：{' → '.join(stages)}")
+        if parent_link:
+            lines.append(f"> **分叉自父主题**：{parent_link}")
+        if child_links:
+            lines.append(f"> **衍生分支主题**：{' · '.join(child_links)}")
+        lines.extend(["", "---", ""])
+        lines.extend(self._render_turns_markdown(rows, max_chars=MAX_TEXT_CHARS, show_agent_switches=True))
+        _atomic_write(note_path, "\n".join(lines).rstrip() + "\n")
+        return stem
+
+    def refresh_thread_handoff(self, thread: Thread) -> Path:
+        rows = self._fetch_thread_events(thread, limit=MAX_LATEST_EVENTS)
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        agents = list(dict.fromkeys(r["agent"] for r in rows)) or thread.agents_list()
+        lines = [
+            f"# Thread Handoff — {thread.name}",
+            "",
+            f"- Thread ID: `{thread.id}`",
+            f"- Thread Name: `{thread.name}`",
+            f"- Agents: `{', '.join(agents)}`",
+            f"- Workspaces: `{', '.join(thread.workspaces) if thread.workspaces else '(none)'}`",
+            f"- Last Synced (UTC): `{now}`",
+            "",
+            "---",
+            "",
+        ]
+        lines.extend(self._render_turns_markdown(rows, show_agent_switches=True))
+        return self.threads.write_handoff_markdown(thread.id, "\n".join(lines).rstrip() + "\n")
+
     def refresh_latest_context(self):
-        """Render global ~/.local/share/agent-sync/latest-context.md for zero-directory handoff."""
-        recent_sessions = self.list_recent_sessions(limit=5)
+        """Render global ~/.local/share/agent-sync/latest-context.md (Thread-aware, anti-cross-talk)."""
+        recent_sessions = self.list_recent_sessions(limit=12)
         now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
         lines = [
             "# Latest Cross-Agent Context (Global Handoff)",
@@ -487,35 +870,76 @@ class SyncStore:
             _atomic_write(self.latest_context_path, "\n".join(lines) + "\n")
             return
 
-        top = recent_sessions[0]
-        lines.extend([
-            "## Most Recent Active Session",
-            f"- Agent: `{top['agent']}` @ `{top['device']}`",
-            f"- Project: `{top['project_key']}`",
-            f"- Session ID: `{top['session_id']}`",
-            f"- Last Activity: `{top['last_ts']}`",
-            "",
-            "## Recent Sessions Index",
-        ])
-        for s in recent_sessions:
-            lines.append(
-                f"- `{s['last_ts']}` | `{s['agent']}` @ `{s['device']}` | `{s['project_key']}` | `{s['session_id'][:12]}` ({s['msg_count']} msgs)"
-            )
-        lines.extend(["", "---", "", "## Recent Turns (Latest Active Thread)", ""])
+        agy_titles = load_agy_custom_titles()
+        claude_titles = load_claude_custom_titles()
+        codex_titles = load_codex_index_titles()
+        meta_titles = self._load_session_titles()
 
-        # If top session belongs to a specific project, show latest cross-agent turns for that project;
-        # otherwise show latest turns of the top session itself.
-        if top["project_key"] != "global":
-            rows = list(reversed(self.conn.execute(
-                """
-                SELECT ts, device, agent, session_id, role, text
-                FROM events
-                WHERE project_key = ?
-                ORDER BY ts DESC
-                LIMIT ?
-                """,
-                (top["project_key"], MAX_LATEST_EVENTS),
-            ).fetchall()))
+        top = recent_sessions[0]
+        active_thread = self.threads.find_by_native(top["agent"], top["session_id"])
+
+        def _title_for_sess(s: dict) -> str:
+            t = self.threads.find_by_native(s["agent"], s["session_id"])
+            if t:
+                return t.name
+            ag, sid = s["agent"], s["session_id"]
+            return (
+                (agy_titles.get(sid) if ag == "antigravity" else None)
+                or (claude_titles.get(sid) if ag.startswith("claude") else None)
+                or (codex_titles.get(sid) if ag == "codex" else None)
+                or meta_titles.get((ag, sid))
+                or sid[:12]
+            )
+
+        if active_thread:
+            active_wss = active_thread.workspaces or self.extract_session_workspaces(top["agent"], top["session_id"])
+            lines.extend([
+                "## Most Recent Active Thread",
+                f"- Thread ID: `{active_thread.id}`",
+                f"- Thread Name: `{active_thread.name}`",
+                f"- Agents: `{', '.join(active_thread.agents_list())}`",
+                f"- Workspaces: `{', '.join(active_wss) if active_wss else '(none)'}`",
+                f"- Last Activity: `{top['last_ts']}`",
+                "",
+            ])
+        else:
+            active_wss = self.extract_session_workspaces(top["agent"], top["session_id"])
+            lines.extend([
+                "## Most Recent Active Session",
+                f"- Agent: `{top['agent']}` @ `{top['device']}`",
+                f"- Title: `{_title_for_sess(top)}`",
+                f"- Session ID: `{top['session_id']}`",
+                f"- Workspaces: `{', '.join(active_wss) if active_wss else '(none)'}`",
+                f"- Last Activity: `{top['last_ts']}`",
+                "",
+            ])
+
+        # Recent 5 distinct Threads / sessions index (prevents parallel task cross-talk)
+        lines.append("## Recent Active Threads / Sessions (Top 5)")
+        shown_keys = set()
+        shown_count = 0
+        for s in recent_sessions:
+            t = self.threads.find_by_native(s["agent"], s["session_id"])
+            k = ("t", t.id) if t else ("s", s["agent"], s["session_id"])
+            if k in shown_keys:
+                continue
+            shown_keys.add(k)
+            if t:
+                lines.append(
+                    f"- `{s['last_ts'][:16]}` | Thread `{t.id}` | **{t.name}** | agents: `{', '.join(t.agents_list())}`"
+                )
+            else:
+                lines.append(
+                    f"- `{s['last_ts'][:16]}` | `{s['agent']}`:`{s['session_id'][:10]}` | **{_title_for_sess(s)}** ({s['msg_count']} msgs)"
+                )
+            shown_count += 1
+            if shown_count >= 5:
+                break
+
+        lines.extend(["", "---", "", "## Recent Turns (Latest Active Thread)", ""])
+        if active_thread:
+            rows = self._fetch_thread_events(active_thread, limit=MAX_LATEST_EVENTS)
+            self.refresh_thread_handoff(active_thread)
         else:
             rows = list(reversed(self.conn.execute(
                 """
@@ -528,14 +952,17 @@ class SyncStore:
                 (top["agent"], top["session_id"], MAX_LATEST_EVENTS),
             ).fetchall()))
 
-        lines.extend(self._render_turns_markdown(rows))
+        lines.extend(self._render_turns_markdown(rows, show_agent_switches=bool(active_thread)))
         _atomic_write(self.latest_context_path, "\n".join(lines).rstrip() + "\n")
-        if os.name == "nt":
-            _ensure_symlink(self.vault_dir / "latest-context.md", self.latest_context_path)
 
     def refresh_project_context(self, project_key: str):
-        """Render `<project>/.agent-sync/live-context.md`, `MEMORY.md`, and vault project views."""
+        """Mirror `.agent-sync/live-context.md` & `MEMORY.md` ONLY inside bound local repo paths.
+        Does NOT create auto-categorized `vault/projects/` directories in Obsidian Vault.
+        """
         if not project_key or project_key == "global":
+            return
+        proj_paths = self.project_paths_for(project_key)
+        if not proj_paths:
             return
         rows = list(reversed(self.conn.execute(
             """
@@ -553,7 +980,7 @@ class SyncStore:
             "",
             f"- Project Key: `{project_key}`",
             f"- Last Synced (UTC): `{now}`",
-            f"- Entries Shown: {len(rows)} (most recent across all synced agents & devices)",
+            f"- Entries Shown: {len(rows)}",
             "",
             "---",
             "",
@@ -561,21 +988,16 @@ class SyncStore:
         lines.extend(self._render_turns_markdown(rows))
         content = "\n".join(lines).rstrip() + "\n"
 
-        slug = project_slug(project_key)
-        vault_proj = self.vault_dir / "projects" / slug
-        _atomic_write(vault_proj / "live-context.md", content)
-
         mem_file = self.memory_file_for(project_key)
         if not mem_file.exists():
             mem_file.write_text(
                 f"# Long-Term Memory — `{project_key}`\n\n"
-                "Record stable architectural decisions, gotchas, commands, and conventions for this project.\n",
+                "Record stable architectural decisions, gotchas, commands, and conventions for this workspace.\n",
                 encoding="utf-8",
             )
-        _ensure_symlink(vault_proj / "MEMORY.md", mem_file)
         mem_text = mem_file.read_text(encoding="utf-8")
 
-        for proj_path in self.project_paths_for(project_key):
+        for proj_path in proj_paths:
             sync_dir = proj_path / ".agent-sync"
             try:
                 _atomic_write(sync_dir / "live-context.md", content)
@@ -586,7 +1008,7 @@ class SyncStore:
     def _load_session_titles(self) -> Dict[Tuple[str, str], str]:
         out: Dict[Tuple[str, str], str] = {}
         for dev_dir in self.events_dir.iterdir():
-            if not dev_dir.is_dir() or dev_dir.name.startswith(".") or dev_dir.name == "memory":
+            if not dev_dir.is_dir() or dev_dir.name.startswith(".") or dev_dir.name in ("memory", "threads"):
                 continue
             meta = dev_dir / "meta" / "sessions.jsonl"
             if not meta.is_file():
@@ -601,8 +1023,15 @@ class SyncStore:
                     continue
         return out
 
-    def refresh_session_note(self, agent: str, session_id: str, fork_parents: Optional[Dict[str, str]] = None):
-        """Render one Obsidian Markdown archive note for (agent, session_id)."""
+    def refresh_session_note(
+        self,
+        agent: str,
+        session_id: str,
+        fork_parents: Optional[Dict[str, str]] = None,
+        title_maps: Optional[dict] = None,
+        thread_link_map: Optional[Dict[Tuple[str, str], str]] = None,
+    ):
+        """Render one Obsidian Markdown archive note in `vault/sessions/<agent>/`."""
         raw_rows = self.conn.execute(
             """
             SELECT ts, device, agent, session_id, project_key, role, text
@@ -627,19 +1056,35 @@ class SyncStore:
         date_prefix = first["ts"][:10] if len(first["ts"]) >= 10 else "unknown-date"
         safe_sid = re.sub(r"[^A-Za-z0-9._-]+", "-", session_id)[:24]
         short_sid = re.sub(r"[^A-Za-z0-9]+", "", session_id)[-8:] or safe_sid[:8]
-        titles = self._load_session_titles()
-        title = titles.get((agent, session_id), "")
+
+        if title_maps is None:
+            title_maps = {
+                "meta": self._load_session_titles(),
+                "agy": load_agy_custom_titles(),
+                "claude": load_claude_custom_titles(),
+                "codex": load_codex_index_titles(),
+            }
+        title = ""
+        if agent == "antigravity":
+            title = title_maps["agy"].get(session_id, "")
+        elif agent.startswith("claude"):
+            title = title_maps["claude"].get(session_id, "")
+        elif agent == "codex":
+            title = title_maps["codex"].get(session_id, "")
+        if not title:
+            title = title_maps["meta"].get((agent, session_id), "")
         if not title:
             for r in rows:
                 if r["role"] == "user":
                     first_line = next((ln.strip() for ln in r["text"].splitlines() if ln.strip()), "")
+                    first_line = re.sub(r"^/[a-z_-]+\s+", "", first_line).strip()
                     if first_line and first_line not in ("接力", "继续", "继续刚才的"):
                         title = first_line[:48]
                         break
         if not title:
             title = session_id[:12]
-        safe_title = re.sub(r'[\\/:*?"<>|\r\n\t#\[\]^|]+', " ", title)
-        safe_title = re.sub(r"\s+", " ", safe_title).strip(" ._-")[:48] or "untitled"
+
+        safe_title = _safe_filename(title)
         forked_from = ""
         if agent == "codex":
             if fork_parents is None:
@@ -658,15 +1103,24 @@ class SyncStore:
                         existing.unlink()
                     except OSError:
                         pass
+
+        workspaces = self.extract_session_workspaces(agent, session_id)
+        thread_stem = (thread_link_map or {}).get((agent, session_id), "")
+
         yaml_title = title.replace('"', '\\"')
         lines = [
             "---",
             f'title: "{yaml_title}"',
             f"agent: {agent}",
             f"device: {first['device']}",
-            f"project_key: {last['project_key']}",
             f"session_id: {session_id}",
         ]
+        if workspaces:
+            lines.append("workspaces:")
+            for w in workspaces:
+                lines.append(f'  - "{w}"')
+        if thread_stem:
+            lines.append(f'thread: "[[{thread_stem}]]"')
         if forked_from:
             lines.append(f"forked_from: {forked_from}")
         lines += [
@@ -677,21 +1131,135 @@ class SyncStore:
             "",
             f"# {branch_tag}{title}",
             "",
-            f"- Agent: `{agent}` @ `{first['device']}` | Project: `{last['project_key']}` | Date: `{date_prefix}`"
+            f"- Agent: `{agent}` @ `{first['device']}` | Date: `{date_prefix}`"
             + (f" | Forked from: `{forked_from}`" if forked_from else ""),
-            "",
         ]
+        if workspaces:
+            lines.append("- **涉及工作空间**：" + " · ".join(f"`{w}`" for w in workspaces))
+        if thread_stem:
+            lines.append(f"- **所属长期主题**：[[{thread_stem}]]")
+        lines.append("")
         lines.extend(self._render_turns_markdown(rows, max_chars=MAX_TEXT_CHARS))
         _atomic_write(note_path, "\n".join(lines).rstrip() + "\n")
+
+    def refresh_vault_index(self, rendered_threads: Optional[List[Tuple[Thread, str, int]]] = None):
+        """Render clean top-level `vault/INDEX.md`."""
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        children_map = self.threads.children_map()
+        if rendered_threads is None:
+            rendered_threads = []
+            for t in self.threads.list(include_archived=False):
+                if not self._is_composite_thread(t, children_map):
+                    continue
+                rows = self._fetch_thread_events(t)
+                if not rows:
+                    continue
+                dp = rows[-1]["ts"][:10]
+                rendered_threads.append((t, self._thread_note_stem(t, dp), len(rows)))
+
+        lines = [
+            "# Agent Knowledge Vault 总览",
+            "",
+            f"- 更新时间：`{now}`",
+            "- 长期记忆：[[memory/MEMORY|全局长期记忆 MEMORY.md]]",
+        ]
+        if (self.vault_dir / "stitch-candidates.md").is_file():
+            lines.append("- 待确认归并清单：[[stitch-candidates|跨 Agent 归并候选清单]]")
+        lines.extend([
+            "",
+            f"## 跨 Agent 长期主题（共 {len(rendered_threads)} 篇）",
+            "",
+        ])
+        if not rendered_threads:
+            lines.append("（尚未执行跨 Agent 合并；可先查看 `stitch-candidates.md` 预览清单并按需合并。）")
+            lines.append("")
+        else:
+            lines.extend([
+                "| 最近日期 | 长期主题 | 跨越 Agent | 涉及工作空间 | 消息数 |",
+                "|---|---|---|---|---:|",
+            ])
+            for t, stem, msg_count in sorted(rendered_threads, key=lambda x: x[1], reverse=True):
+                dp = stem[:10]
+                agents = ", ".join(f"`{a}`" for a in t.agents_list())
+                wss = " · ".join(f"`{w}`" for w in t.workspaces[:4]) if t.workspaces else "—"
+                lines.append(f"| `{dp}` | [[threads/{stem}\\|{t.name}]] | {agents} | {wss} | {msg_count} |")
+            lines.append("")
+
+        lines.extend([
+            "## 目录说明",
+            "- `threads/`：真正跨 Agent 延续（或含分支双链）的长期主题，不再按 Agent 拆分。",
+            "- `sessions/`：按 Agent 原样留底的单场会话原始记录。",
+            "- `memory/`：跨设备同步的长期记忆 `MEMORY.md`。",
+            "",
+        ])
+        _atomic_write(self.vault_dir / "INDEX.md", "\n".join(lines))
 
     def rebuild_vault(self) -> int:
         from .parsers import codex_fork_parents
         fork_parents = codex_fork_parents()
+
+        # Clean up legacy auto-categorized vault/projects/, vault/global/, vault/README.md, vault/latest-context.md
+        for obsolete_dir in (self.vault_dir / "projects", self.vault_dir / "global"):
+            if obsolete_dir.is_symlink():
+                obsolete_dir.unlink()
+            elif obsolete_dir.is_dir():
+                shutil.rmtree(obsolete_dir, ignore_errors=True)
+        for obsolete_file in (self.vault_dir / "README.md", self.vault_dir / "latest-context.md"):
+            if obsolete_file.is_symlink() or obsolete_file.is_file():
+                try:
+                    obsolete_file.unlink()
+                except OSError:
+                    pass
+        self._init_vault_skeleton()
+
+        # 1. Render composite Threads first and build session -> thread_stem link map
+        all_threads = self.threads.list(include_archived=False)
+        by_id = {t.id: t for t in self.threads.list(include_archived=True)}
+        children_map = self.threads.children_map()
+        thread_link_map: Dict[Tuple[str, str], str] = {}
+        rendered_threads: List[Tuple[Thread, str, int]] = []
+        valid_thread_files: Set[str] = set()
+
+        for t in all_threads:
+            stem = self.refresh_thread_note(t, children_map=children_map, all_threads_by_id=by_id)
+            if stem:
+                valid_thread_files.add(f"{stem}.md")
+                rows = self._fetch_thread_events(t)
+                rendered_threads.append((t, stem, len(rows)))
+                for pair in t.all_native_pairs():
+                    thread_link_map[pair] = f"threads/{stem}"
+
+        # Clean stale notes in vault/threads/
+        threads_vdir = self.vault_dir / "threads"
+        if threads_vdir.is_dir():
+            for md in threads_vdir.glob("*.md"):
+                if md.name not in valid_thread_files:
+                    try:
+                        md.unlink()
+                    except OSError:
+                        pass
+
+        # 2. Render all individual session archive notes
+        title_maps = {
+            "meta": self._load_session_titles(),
+            "agy": load_agy_custom_titles(),
+            "claude": load_claude_custom_titles(),
+            "codex": load_codex_index_titles(),
+        }
         sessions = self.conn.execute(
             "SELECT DISTINCT agent, session_id FROM events"
         ).fetchall()
         for row in sessions:
-            self.refresh_session_note(row["agent"], row["session_id"], fork_parents=fork_parents)
+            self.refresh_session_note(
+                row["agent"],
+                row["session_id"],
+                fork_parents=fork_parents,
+                title_maps=title_maps,
+                thread_link_map=thread_link_map,
+            )
+
+        # 3. Refresh INDEX.md, bound repo .agent-sync/, and global latest-context.md
+        self.refresh_vault_index(rendered_threads=rendered_threads)
         projects = self.conn.execute(
             "SELECT DISTINCT project_key FROM events WHERE project_key != 'global'"
         ).fetchall()
@@ -714,19 +1282,46 @@ class SyncStore:
         ).fetchall()
         return [dict(r) for r in rows]
 
-    def build_handoff_pack(self, project_key: Optional[str] = None, limit: int = 16) -> str:
+    def build_handoff_pack(
+        self,
+        project_key: Optional[str] = None,
+        limit: int = 16,
+        thread_id: Optional[str] = None,
+        thread_query: Optional[str] = None,
+    ) -> str:
         """Build a concise, ready-to-paste handoff prompt for any agent window."""
-        if project_key:
+        chosen_thread: Optional[Thread] = None
+        if thread_id:
+            try:
+                chosen_thread = self.threads.get(thread_id)
+            except ThreadError:
+                pass
+        elif thread_query:
+            try:
+                chosen_thread = self.threads.get(thread_query)
+            except ThreadError:
+                pass
+
+        rows = []
+        scope = ""
+        if chosen_thread is not None:
+            rows = self._fetch_thread_events(chosen_thread, limit=limit)
+            scope = f"Thread {chosen_thread.id} ({chosen_thread.name})"
+        elif project_key:
             rows = self.tail(limit=limit, project_key=project_key)
             scope = project_key
+            # Try finding associated thread of the latest session in this project
+            if rows:
+                chosen_thread = self.threads.find_by_native(rows[-1]["agent"], rows[-1]["session_id"])
         else:
             recent = self.list_recent_sessions(limit=1)
             if not recent:
                 return "(No synced conversation history yet.)"
             top = recent[0]
-            if top["project_key"] != "global":
-                scope = top["project_key"]
-                rows = self.tail(limit=limit, project_key=scope)
+            chosen_thread = self.threads.find_by_native(top["agent"], top["session_id"])
+            if chosen_thread is not None:
+                rows = self._fetch_thread_events(chosen_thread, limit=limit)
+                scope = f"Thread {chosen_thread.id} ({chosen_thread.name})"
             else:
                 scope = f"{top['agent']}:{top['session_id'][:12]}"
                 rows = list(reversed(self.conn.execute(
@@ -745,6 +1340,11 @@ class SyncStore:
             "",
             f"- Scope: `{scope}`",
         ]
+        if chosen_thread is not None:
+            lines.append(f"- Thread ID: `{chosen_thread.id}`")
+            lines.append(f"- Thread Name: `{chosen_thread.name}`")
+            if chosen_thread.workspaces:
+                lines.append(f"- Workspaces: `{', '.join(chosen_thread.workspaces)}`")
         if project_key and project_key != "global":
             mem = self.memory_file_for(project_key)
             if mem.exists():
@@ -752,7 +1352,7 @@ class SyncStore:
                 if len(mem_body.splitlines()) > 3:
                     lines.extend(["", "## Project Long-Term Memory", "", mem_body[:2000]])
         lines.extend(["", "## Recent Conversation Timeline", ""])
-        lines.extend(self._render_turns_markdown(rows, max_chars=900))
+        lines.extend(self._render_turns_markdown(rows, max_chars=900, show_agent_switches=bool(chosen_thread)))
         return "\n".join(lines).rstrip() + "\n"
 
     def tail(self, limit: int = 20, project_key: Optional[str] = None, agent: Optional[str] = None) -> List[sqlite3.Row]:
@@ -798,24 +1398,32 @@ class SyncStore:
 
     def stats(self) -> dict:
         total = self.conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
-        by_agent = dict(
-            self.conn.execute("SELECT agent, COUNT(*) FROM events GROUP BY agent").fetchall()
-        )
-        by_device = dict(
-            self.conn.execute("SELECT device, COUNT(*) FROM events GROUP BY device").fetchall()
-        )
+        by_agent = {
+            r["agent"]: r["cnt"]
+            for r in self.conn.execute("SELECT agent, COUNT(*) AS cnt FROM events GROUP BY agent").fetchall()
+        }
+        by_device = {
+            r["device"]: r["cnt"]
+            for r in self.conn.execute("SELECT device, COUNT(*) AS cnt FROM events GROUP BY device").fetchall()
+        }
         projects = [
             dict(r)
             for r in self.conn.execute(
                 "SELECT project_key, local_path, updated_at FROM project_registry ORDER BY updated_at DESC"
             ).fetchall()
         ]
+        children_map = self.threads.children_map()
+        all_threads = self.threads.list(include_archived=False)
+        composite_threads = [t for t in all_threads if self._is_composite_thread(t, children_map)]
         return {
             "device_id": self.device_id,
+            "data_dir": str(self.data_dir),
+            "vault_dir": str(self.vault_dir),
+            "latest_context": str(self.latest_context_path),
             "total_events": total,
             "by_agent": by_agent,
             "by_device": by_device,
+            "threads_total": len(all_threads),
+            "threads_composite": len(composite_threads),
             "projects": projects,
-            "vault_dir": str(self.vault_dir),
-            "latest_context": str(self.latest_context_path),
         }

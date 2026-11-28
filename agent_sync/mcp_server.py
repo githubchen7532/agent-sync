@@ -1,4 +1,4 @@
-"""Zero-dependency stdio MCP server exposing cross-agent session history and long-term memory."""
+"""Zero-dependency stdio MCP server exposing cross-agent session history, Threads, and long-term memory."""
 import json
 import sys
 
@@ -10,11 +10,14 @@ TOOLS = [
         "name": "get_latest_context",
         "description": (
             "Read the most recent cross-agent & cross-device conversation context for seamless handoff ('接力'). "
-            "Pass `project` (local path or project_key) to scope to one project, or omit it for the latest active thread."
+            "Optionally pass `thread_id` (e.g. 't-20261123-17b9fb'), `thread_query` (keyword matching a Thread name), "
+            "or `project` (local path/project_key); omit all to read the latest active Thread."
         ),
         "inputSchema": {
             "type": "object",
             "properties": {
+                "thread_id": {"type": "string", "description": "Optional Thread ID (e.g. t-20261123-17b9fb)"},
+                "thread_query": {"type": "string", "description": "Optional keyword matching a Thread title"},
                 "project": {"type": "string", "description": "Optional local project directory path or project_key"},
                 "limit": {"type": "integer", "description": "Max turns to return (default 16)", "default": 16},
             },
@@ -22,7 +25,7 @@ TOOLS = [
     },
     {
         "name": "search_history",
-        "description": "Full-text search across all synced conversations (isolated Claude, host Claude, Codex, Antigravity, all devices).",
+        "description": "Full-text search across all synced conversations (host Claude, Codex, Antigravity, all devices).",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -35,7 +38,7 @@ TOOLS = [
     },
     {
         "name": "list_recent_sessions",
-        "description": "List recent sessions across all synced agents and devices.",
+        "description": "List recent sessions and active Threads across all synced agents and devices.",
         "inputSchema": {
             "type": "object",
             "properties": {
@@ -79,7 +82,7 @@ def handle_request(req: dict, store: SyncStore, sync_before_read: bool = True):
             "result": {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "agent-sync", "version": "0.2.0"},
+                "serverInfo": {"name": "agent-sync", "version": "0.3.0"},
             },
         }
     if method == "notifications/initialized":
@@ -92,14 +95,17 @@ def handle_request(req: dict, store: SyncStore, sync_before_read: bool = True):
         name = params.get("name")
         args = params.get("arguments") or {}
         try:
-            # Refresh local logs quickly before reading so handoffs are always up to the second
             if sync_before_read and name in ("get_latest_context", "search_history", "list_recent_sessions"):
                 run_once(store, do_git=False)
 
             if name == "get_latest_context":
                 pk = _resolve_project(args.get("project"))
+                tid = str(args.get("thread_id") or "").strip() or None
+                tquery = str(args.get("thread_query") or "").strip() or None
                 limit = max(1, min(int(args.get("limit", 16)), 50))
-                text = store.build_handoff_pack(project_key=pk, limit=limit)
+                text = store.build_handoff_pack(
+                    project_key=pk, limit=limit, thread_id=tid, thread_query=tquery
+                )
             elif name == "search_history":
                 q = str(args.get("query", "")).strip()
                 pk = _resolve_project(args.get("project"))
@@ -117,6 +123,11 @@ def handle_request(req: dict, store: SyncStore, sync_before_read: bool = True):
             elif name == "list_recent_sessions":
                 limit = max(1, min(int(args.get("limit", 10)), 30))
                 sessions = store.list_recent_sessions(limit=limit)
+                for s in sessions:
+                    t = store.threads.find_by_native(s["agent"], s["session_id"])
+                    if t:
+                        s["thread_id"] = t.id
+                        s["thread_name"] = t.name
                 text = json.dumps(sessions, ensure_ascii=False, indent=2)
             elif name == "append_memory":
                 note = str(args.get("note", "")).strip()

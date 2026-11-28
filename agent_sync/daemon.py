@@ -2,6 +2,7 @@
 import signal
 import sys
 import time
+from typing import Iterable, Tuple
 
 from .git_sync import sync_git
 from .parsers import discover_sources, parse_file_incremental
@@ -10,6 +11,35 @@ from .store import SyncStore
 POLL_INTERVAL = 1.5
 GIT_DEBOUNCE_SECONDS = 15.0
 GIT_PULL_INTERVAL = 30.0
+
+
+def _refresh_after_ingest(store: SyncStore, touched_projects: Iterable[str], touched_sessions: Iterable[Tuple[str, str]]):
+    sessions_list = list(touched_sessions)
+    tagged_tids = set(store.process_thread_tags(sessions_list))
+
+    # Find any threads owning touched sessions
+    for agent, sid in sessions_list:
+        t = store.threads.find_by_native(agent, sid)
+        if t is not None:
+            tagged_tids.add(t.id)
+
+    children_map = store.threads.children_map()
+    by_id = {t.id: t for t in store.threads.list(include_archived=True)}
+    thread_link_map = {}
+    for tid in tagged_tids:
+        t = by_id.get(tid)
+        if t is not None:
+            stem = store.refresh_thread_note(t, children_map=children_map, all_threads_by_id=by_id)
+            if stem:
+                for pair in t.all_native_pairs():
+                    thread_link_map[pair] = f"threads/{stem}"
+
+    for pk in touched_projects:
+        store.refresh_project_context(pk)
+    for agent, sid in sessions_list:
+        store.refresh_session_note(agent, sid, thread_link_map=thread_link_map)
+    if tagged_tids:
+        store.refresh_vault_index()
 
 
 def run_once(store: SyncStore, do_git: bool = True) -> dict:
@@ -43,10 +73,8 @@ def run_once(store: SyncStore, do_git: bool = True) -> dict:
         touched_projects.update(rprojs)
         touched_sessions.update(rsess)
 
-    for pk in touched_projects:
-        store.refresh_project_context(pk)
-    for agent, sid in touched_sessions:
-        store.refresh_session_note(agent, sid)
+    if touched_projects or touched_sessions:
+        _refresh_after_ingest(store, touched_projects, touched_sessions)
     if local_added > 0 or remote_added > 0 or not store.latest_context_path.exists():
         store.refresh_latest_context()
 
@@ -92,10 +120,8 @@ def serve_forever(store: SyncStore):
         if should_git:
             git_ok, git_msg = sync_git(store.events_dir, store.device_id)
             remote_added, rprojs, rsess = store.ingest_event_files()
-            for pk in rprojs:
-                store.refresh_project_context(pk)
-            for agent, sid in rsess:
-                store.refresh_session_note(agent, sid)
+            if rprojs or rsess:
+                _refresh_after_ingest(store, rprojs, rsess)
             if remote_added > 0:
                 store.refresh_latest_context()
             last_git_sync = now

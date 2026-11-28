@@ -10,7 +10,9 @@ import sys
 from .daemon import run_once, serve_forever
 from .git_sync import get_remote_url, set_remote, sync_git
 from .mcp_server import serve_stdio
-from .store import SyncStore, canonical_project_key
+from .stitcher import apply_stitch_groups, render_candidates_markdown, scan_stitch_candidates
+from .store import SyncStore, _atomic_write, canonical_project_key
+from .threads import ThreadError
 
 
 def _resolve_project_filter(raw: str) -> str:
@@ -27,7 +29,6 @@ def _resolve_project_filter(raw: str) -> str:
 
 def _copy_clipboard(text: str) -> bool:
     if os.name == "nt":
-        # Prefer PowerShell Set-Clipboard for clean UTF-8 Chinese text on Windows
         for ps in ("powershell.exe", "pwsh.exe"):
             if shutil.which(ps):
                 try:
@@ -62,7 +63,6 @@ def _copy_clipboard(text: str) -> bool:
                 return True
             except Exception:
                 pass
-    # Fallback via GTK3 (installed on Linux desktop)
     if os.environ.get("DISPLAY"):
         try:
             import gi
@@ -120,7 +120,7 @@ def main(argv=None):
 
     sub.add_parser("run", help="Run the real-time sync daemon in foreground")
     sub.add_parser("mcp", help="Run stdio MCP server for Codex / Antigravity")
-    sub.add_parser("rebuild-vault", help="Rebuild all Obsidian session notes from local index")
+    sub.add_parser("rebuild-vault", help="Rebuild all Obsidian notes, composite threads, and INDEX.md")
 
     p_sync = sub.add_parser("sync-now", help="Run one sync cycle immediately")
     p_sync.add_argument("--no-git", action="store_true", help="Skip Git remote pull/push")
@@ -131,7 +131,7 @@ def main(argv=None):
     p_tail = sub.add_parser("tail", help="Show recent synced messages")
     p_tail.add_argument("-n", "--limit", type=int, default=20)
     p_tail.add_argument("--project", help="Local project path or project_key")
-    p_tail.add_argument("--agent", help="Filter by agent (claude-cli-iso, claude-desktop-iso, claude-host, codex, antigravity)")
+    p_tail.add_argument("--agent", help="Filter by agent (claude-host, codex, antigravity, claude-cli-iso)")
 
     p_search = sub.add_parser("search", help="Full-text search across all synced sessions")
     p_search.add_argument("query", help="FTS5 search query")
@@ -139,7 +139,8 @@ def main(argv=None):
     p_search.add_argument("--project", help="Local project path or project_key")
 
     p_pack = sub.add_parser("pack", help="Build a handoff context pack and copy it to the clipboard")
-    p_pack.add_argument("--project", help="Local project path or project_key (defaults to latest active session)")
+    p_pack.add_argument("--thread", help="Thread ID or title keyword to pack")
+    p_pack.add_argument("--project", help="Local project path or project_key")
     p_pack.add_argument("-n", "--limit", type=int, default=16)
     p_pack.add_argument("--stdout", action="store_true", help="Print the pack to stdout instead of only copying")
 
@@ -147,16 +148,42 @@ def main(argv=None):
     p_rem.add_argument("note", help="Fact, decision, or preference to remember")
     p_rem.add_argument("--project", help="Local project path or project_key (defaults to global)")
 
-    p_handoff = sub.add_parser("handoff", help="Sync immediately and launch isolated Claude or Codex with handoff prompt")
+    p_handoff = sub.add_parser("handoff", help="Sync immediately and launch host Claude or Codex with handoff prompt")
     p_handoff.add_argument("target", choices=("claude", "codex"))
-    p_handoff.add_argument("--workspace", type=Path, help="Project directory (recommended for claude)")
-    p_handoff.add_argument("--write", action="store_true", help="Enable --workspace-write for isolated Claude")
+    p_handoff.add_argument("--workspace", type=Path, help="Optional working directory")
 
-    p_bind = sub.add_parser("bind-project", help="Register a local project path and refresh its live-context.md")
+    p_bind = sub.add_parser("bind-project", help="Register a local workspace path and refresh its .agent-sync/live-context.md")
     p_bind.add_argument("path", type=Path)
 
     p_remote = sub.add_parser("init-remote", help="Attach a private Git repository for cross-device sync")
     p_remote.add_argument("url", help="Private Git repository URL (HTTPS or SSH)")
+
+    # Cross-agent stitching commands (preview-first!)
+    p_stitch = sub.add_parser("stitch", help="Discover and manage cross-agent continuation candidates")
+    stitch_sub = p_stitch.add_subparsers(dest="stitch_cmd", required=True)
+    p_scan = stitch_sub.add_parser("scan", help="Read-only scan producing vault/stitch-candidates.md preview")
+    p_scan.add_argument("--json", action="store_true", help="Print scan summary JSON")
+    p_apply = stitch_sub.add_parser("apply", help="Apply user-approved stitch candidate groups")
+    p_apply.add_argument("--groups", help="Comma-separated candidate group IDs (e.g. G1,G2,M1)")
+    p_apply.add_argument("--auto-high", action="store_true", help="Apply all Tier 1 high-confidence groups")
+    p_apply.add_argument("--apply-forks", action="store_true", help="Link Codex forked branches via parent_thread_id")
+
+    # Thread management commands
+    p_threads = sub.add_parser("threads", help="Manage long-lived cross-agent Threads")
+    th_sub = p_threads.add_subparsers(dest="threads_cmd", required=True)
+    p_tlist = th_sub.add_parser("list", help="List cross-agent Threads (use --all to include single-session)")
+    p_tlist.add_argument("--all", action="store_true")
+    p_tmerge = th_sub.add_parser("merge", help="Merge source thread(s) into target thread")
+    p_tmerge.add_argument("target", help="Target thread ID or name")
+    p_tmerge.add_argument("sources", nargs="+", help="One or more source thread IDs or names")
+    p_tunmerge = th_sub.add_parser("unmerge", help="Losslessly split a native session out of a thread")
+    p_tunmerge.add_argument("thread", help="Thread ID or name")
+    p_tunmerge.add_argument("agent", help="Agent name (e.g. codex, claude-host, antigravity)")
+    p_tunmerge.add_argument("session_id", help="Native session ID")
+    p_tunmerge.add_argument("--name", help="Optional title for the detached thread")
+    p_trename = th_sub.add_parser("rename", help="Rename a Thread and lock its title")
+    p_trename.add_argument("thread", help="Thread ID or name")
+    p_trename.add_argument("name", help="New unified title")
 
     args = parser.parse_args(argv)
     store = SyncStore()
@@ -182,17 +209,15 @@ def main(argv=None):
             if args.json:
                 print(json.dumps(info, ensure_ascii=False, indent=2))
             else:
-                print(f"Device ID      : {info['device_id']}")
-                print(f"Service State  : {info['service_state']}")
-                print(f"Git Remote     : {info['git_remote'] or '(not configured)'}")
-                print(f"Obsidian Vault : {info['vault_dir']}")
-                print(f"Latest Context : {info['latest_context']}")
-                print(f"Total Events   : {info['total_events']}")
-                print(f"By Agent       : {info['by_agent']}")
-                print(f"By Device      : {info['by_device']}")
-                print(f"Projects ({len(info['projects'])}):")
-                for pr in info["projects"][:15]:
-                    print(f"  - {pr['project_key']} -> {pr['local_path']}")
+                print(f"Device ID         : {info['device_id']}")
+                print(f"Service State     : {info['service_state']}")
+                print(f"Git Remote        : {info['git_remote'] or '(not configured)'}")
+                print(f"Obsidian Vault    : {info['vault_dir']}")
+                print(f"Latest Context    : {info['latest_context']}")
+                print(f"Total Events      : {info['total_events']}")
+                print(f"By Agent          : {info['by_agent']}")
+                print(f"By Device         : {info['by_device']}")
+                print(f"Composite Threads : {info['threads_composite']} (total tracked: {info['threads_total']})")
             return 0
         if args.cmd == "tail":
             pk = _resolve_project_filter(args.project) if args.project else None
@@ -205,7 +230,11 @@ def main(argv=None):
         if args.cmd == "pack":
             run_once(store, do_git=False)
             pk = _resolve_project_filter(args.project) if args.project else None
-            pack = store.build_handoff_pack(project_key=pk, limit=args.limit)
+            pack = store.build_handoff_pack(
+                project_key=pk,
+                limit=args.limit,
+                thread_query=args.thread,
+            )
             if args.stdout:
                 print(pack, end="")
             else:
@@ -222,47 +251,15 @@ def main(argv=None):
             return 0
         if args.cmd == "handoff":
             run_once(store, do_git=False)
+            ws = args.workspace.expanduser().resolve() if args.workspace else Path.cwd()
+            store.close()
+            os.chdir(ws)
+            prompt = "接力"
             if args.target == "claude":
-                iso_bin = Path.home() / ".local/bin/claude-cli-iso"
-                if os.name != "nt" and iso_bin.is_file():
-                    cmd = [str(iso_bin)]
-                    if args.workspace:
-                        ws = args.workspace.expanduser().resolve()
-                        pk, lp = canonical_project_key(str(ws))
-                        if lp and pk != "global":
-                            store.register_project(pk, lp)
-                            store.refresh_project_context(pk)
-                        cmd += ["--workspace", str(ws)]
-                        if args.write:
-                            cmd += ["--workspace-write"]
-                        cmd += ["--", "接力：请先读取 /work/.agent-sync/live-context.md 和 /work/.agent-sync/MEMORY.md（如存在），用3行确认当前进度，然后准备继续。"]
-                    else:
-                        pack = store.build_handoff_pack(limit=12)
-                        cmd += ["--", pack]
-                    store.close()
-                    os.execvp(cmd[0], cmd)
-                else:
-                    ws = args.workspace.expanduser().resolve() if args.workspace else Path.cwd()
-                    pk, lp = canonical_project_key(str(ws))
-                    if lp and pk != "global":
-                        store.register_project(pk, lp)
-                        store.refresh_project_context(pk)
-                    store.close()
-                    os.chdir(ws)
-                    prompt = "接力：请先读取当前项目的 .agent-sync/live-context.md（若不存在则读取 ~/.local/share/agent-sync/latest-context.md）和 MEMORY.md，用3行确认当前进度，然后准备继续。"
-                    return subprocess.call(["claude", prompt])
-            else:
-                ws = args.workspace.expanduser().resolve() if args.workspace else Path.cwd()
-                pk, lp = canonical_project_key(str(ws))
-                if lp and pk != "global":
-                    store.register_project(pk, lp)
-                    store.refresh_project_context(pk)
-                store.close()
-                os.chdir(ws)
-                prompt = "接力：请先读取当前项目的 .agent-sync/live-context.md（若不存在则读取 ~/.local/share/agent-sync/latest-context.md）和 MEMORY.md，用3行确认当前进度，然后准备继续。"
-                if os.name == "nt":
-                    return subprocess.call(["codex", prompt])
-                os.execvp("codex", ["codex", prompt])
+                return subprocess.call(["claude", prompt])
+            if os.name == "nt":
+                return subprocess.call(["codex", prompt])
+            os.execvp("codex", ["codex", prompt])
         if args.cmd == "bind-project":
             pk, local_path = canonical_project_key(str(args.path))
             if not local_path or pk == "global":
@@ -281,14 +278,87 @@ def main(argv=None):
             if not ok:
                 print(f"Warning: remote saved, initial sync reported: {msg}", file=sys.stderr)
                 return 1
-            remote_added, rprojs, rsess = store.ingest_event_files()
-            for pk in rprojs:
-                store.refresh_project_context(pk)
-            for agent, sid in rsess:
-                store.refresh_session_note(agent, sid)
-            store.refresh_latest_context()
+            remote_added, _, _ = store.ingest_event_files()
+            store.rebuild_vault()
             print(f"Remote configured & synced: {args.url} (pulled {remote_added} remote events)")
             return 0
+        if args.cmd == "stitch":
+            cand_json_path = store.data_dir / "stitch-candidates.json"
+            cand_md_path = store.vault_dir / "stitch-candidates.md"
+            if args.stitch_cmd == "scan":
+                res = scan_stitch_candidates(store, thread_store=store.threads)
+                _atomic_write(cand_json_path, json.dumps(res, ensure_ascii=False, indent=2) + "\n")
+                _atomic_write(cand_md_path, render_candidates_markdown(res))
+                store.refresh_vault_index()
+                if args.json:
+                    print(json.dumps({
+                        "total_sessions": res["total_sessions"],
+                        "tier1_count": len(res["tier1_groups"]),
+                        "tier2_count": len(res["tier2_groups"]),
+                        "fork_count": len(res["fork_links"]),
+                        "report_path": str(cand_md_path),
+                    }, ensure_ascii=False, indent=2))
+                else:
+                    print(f"Read-only scan complete ({res['total_sessions']} sessions):")
+                    print(f"  Tier 1 (high confidence): {len(res['tier1_groups'])} groups")
+                    print(f"  Tier 2 (medium/review)  : {len(res['tier2_groups'])} groups")
+                    print(f"  Fork links (wikilink)   : {len(res['fork_links'])} links")
+                    print(f"  Preview report          : {cand_md_path}")
+                return 0
+            if args.stitch_cmd == "apply":
+                if not args.groups and not args.auto_high and not args.apply_forks:
+                    print("Specify --groups G1,G2, --auto-high, or --apply-forks (run `agent-sync stitch scan` first).", file=sys.stderr)
+                    return 1
+                if cand_json_path.is_file():
+                    scan_res = json.loads(cand_json_path.read_text(encoding="utf-8"))
+                else:
+                    scan_res = scan_stitch_candidates(store, thread_store=store.threads)
+                gids = [g.strip() for g in (args.groups or "").split(",") if g.strip()]
+                out = apply_stitch_groups(
+                    store,
+                    store.threads,
+                    scan_res,
+                    group_ids=gids,
+                    auto_high=args.auto_high,
+                    apply_forks=args.apply_forks,
+                )
+                store.rebuild_vault()
+                print(json.dumps(out, ensure_ascii=False, indent=2))
+                return 0
+        if args.cmd == "threads":
+            try:
+                if args.threads_cmd == "list":
+                    children_map = store.threads.children_map()
+                    threads = store.threads.list(include_archived=False)
+                    if not args.all:
+                        threads = [t for t in threads if store._is_composite_thread(t, children_map)]
+                    if not threads:
+                        print("(no composite threads yet; pass --all to view single-session threads)")
+                        return 0
+                    for t in threads:
+                        agents = ",".join(t.agents_list())
+                        wss = ", ".join(t.workspaces[:3]) if t.workspaces else "—"
+                        parent = f" ↳ {t.parent_thread_id}" if t.parent_thread_id else ""
+                        print(f"{t.id} | {t.updated_at[:10]} | [{agents}] ({t.session_count()}) | {t.name}{parent} | ws: {wss}")
+                    return 0
+                if args.threads_cmd == "merge":
+                    t = store.threads.merge(args.target, args.sources, reason="manual", confidence="manual")
+                    store.rebuild_vault()
+                    print(f"Merged into {t.id} ({t.name}) — now binds {t.session_count()} sessions.")
+                    return 0
+                if args.threads_cmd == "unmerge":
+                    t, detached = store.threads.unmerge(args.thread, args.agent, args.session_id, new_name=args.name)
+                    store.rebuild_vault()
+                    print(f"Split {args.agent}:{args.session_id} out of {t.id} into new thread {detached.id} ({detached.name}).")
+                    return 0
+                if args.threads_cmd == "rename":
+                    t = store.threads.rename(args.thread, args.name, lock=True)
+                    store.rebuild_vault()
+                    print(f"Renamed {t.id} -> {t.name} (locked)")
+                    return 0
+            except ThreadError as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
     finally:
         store.close()
     return 0
