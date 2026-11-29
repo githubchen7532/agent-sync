@@ -285,6 +285,50 @@ class SyncStore:
         _ensure_symlink(self.vault_dir / "memory/MEMORY.md", global_mem)
         (self.vault_dir / "threads").mkdir(parents=True, exist_ok=True)
         (self.vault_dir / "sessions").mkdir(parents=True, exist_ok=True)
+        base_file = self.vault_dir / "会话看板.base"
+        if not base_file.exists():
+            base_file.write_text(
+                "properties:\n"
+                "  note.title:\n    displayName: 标题\n"
+                "  note.agents:\n    displayName: 跨越 Agent\n"
+                "  note.agent:\n    displayName: Agent\n"
+                "  note.workspaces:\n    displayName: 涉及工作空间\n"
+                "  note.messages:\n    displayName: 消息数\n"
+                "  note.updated_at:\n    displayName: 最近更新\n"
+                "  note.started_at:\n    displayName: 开始时间\n"
+                "  note.thread:\n    displayName: 所属长期主题\n\n"
+                "views:\n"
+                "  - type: table\n"
+                "    name: 长期主题\n"
+                "    filters:\n"
+                "      and:\n"
+                '        - file.inFolder("threads")\n'
+                "    order:\n"
+                "      - file.name\n"
+                "      - agents\n"
+                "      - workspaces\n"
+                "      - messages\n"
+                "      - updated_at\n"
+                "    sort:\n"
+                "      - property: updated_at\n"
+                "        direction: DESC\n\n"
+                "  - type: table\n"
+                "    name: 全部会话（不分 Agent）\n"
+                "    filters:\n"
+                "      and:\n"
+                '        - file.inFolder("sessions")\n'
+                "    order:\n"
+                "      - file.name\n"
+                "      - agent\n"
+                "      - workspaces\n"
+                "      - messages\n"
+                "      - updated_at\n"
+                "      - thread\n"
+                "    sort:\n"
+                "      - property: updated_at\n"
+                "        direction: DESC\n",
+                encoding="utf-8",
+            )
 
     def _init_schema(self):
         self.conn.executescript(
