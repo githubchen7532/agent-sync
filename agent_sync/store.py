@@ -254,6 +254,7 @@ class SyncStore:
         self.events_dir = self.data_dir / "events"
         self.memory_dir = self.events_dir / "memory"
         self.threads_dir = self.events_dir / "threads"
+        self.ignored_sessions_path = self.events_dir / "ignored_sessions.json"
         self.vault_dir = self.data_dir / "vault"
         self.latest_context_path = self.data_dir / "latest-context.md"
         self.db_path = self.data_dir / "index.db"
@@ -496,16 +497,155 @@ class SyncStore:
             return True
         return False
 
+    def load_ignored_sessions(self) -> Set[Tuple[str, str]]:
+        if not self.ignored_sessions_path.is_file():
+            return set()
+        try:
+            data = json.loads(self.ignored_sessions_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return set()
+        out: Set[Tuple[str, str]] = set()
+        if isinstance(data, list):
+            for rec in data:
+                if isinstance(rec, dict) and rec.get("agent") and rec.get("session_id"):
+                    out.add((str(rec["agent"]), str(rec["session_id"])))
+        return out
+
+    def add_ignored_sessions(self, pairs: Iterable[Tuple[str, str]]) -> int:
+        existing = self.load_ignored_sessions()
+        before = len(existing)
+        for ag, sid in pairs:
+            if ag and sid:
+                existing.add((str(ag), str(sid)))
+        ordered = [{"agent": a, "session_id": s} for a, s in sorted(existing)]
+        _atomic_write(self.ignored_sessions_path, json.dumps(ordered, ensure_ascii=False, indent=2) + "\n")
+        return len(existing) - before
+
+    def purge_sessions(self, pairs: Iterable[Tuple[str, str]]) -> dict:
+        """Remove specified (agent, session_id) pairs from index, events, threads, and vault,
+        and add them to ignored_sessions.json so they are never re-imported.
+        Never touches native ~/.claude/ or ~/.codex/ source files.
+        """
+        target_set = {(str(a), str(s)) for a, s in pairs if a and s}
+        if not target_set:
+            return {"purged_sessions": 0, "deleted_events": 0, "rewritten_logs": 0, "deleted_vault_notes": 0}
+
+        self.add_ignored_sessions(target_set)
+
+        # 1. Remove from SQLite (events, events_fts, session_workspaces)
+        deleted_events = 0
+        for ag, sid in target_set:
+            eids = [
+                r["event_id"]
+                for r in self.conn.execute(
+                    "SELECT event_id FROM events WHERE agent = ? AND session_id = ?", (ag, sid)
+                ).fetchall()
+            ]
+            if eids:
+                deleted_events += len(eids)
+                for i in range(0, len(eids), 500):
+                    chunk = eids[i : i + 500]
+                    qmarks = ",".join("?" for _ in chunk)
+                    self.conn.execute(f"DELETE FROM events_fts WHERE event_id IN ({qmarks})", chunk)
+                self.conn.execute("DELETE FROM events WHERE agent = ? AND session_id = ?", (ag, sid))
+            self.conn.execute("DELETE FROM session_workspaces WHERE agent = ? AND session_id = ?", (ag, sid))
+        self.conn.commit()
+
+        # 2. Rewrite device JSONL logs atomically to exclude purged sessions
+        rewritten_logs = 0
+        for dev_dir in sorted(self.events_dir.iterdir()):
+            if not dev_dir.is_dir() or dev_dir.name.startswith(".") or dev_dir.name in ("memory", "threads"):
+                continue
+            for jsonl in sorted(dev_dir.glob("*.jsonl")):
+                try:
+                    raw_lines = jsonl.read_text(encoding="utf-8", errors="replace").splitlines()
+                except OSError:
+                    continue
+                kept = []
+                removed_any = False
+                for ln in raw_lines:
+                    if not ln.strip():
+                        continue
+                    try:
+                        ev = json.loads(ln)
+                    except ValueError:
+                        kept.append(ln)
+                        continue
+                    if (ev.get("agent"), ev.get("session_id")) in target_set:
+                        removed_any = True
+                    else:
+                        kept.append(ln)
+                if removed_any:
+                    _atomic_write(jsonl, ("\n".join(kept) + "\n") if kept else "")
+                    self.set_cursor(jsonl, jsonl.stat().st_size, len(kept))
+                    rewritten_logs += 1
+
+        # 3. Clean up Thread references (delete empty Threads, unlink purged sessions from multi-session ones)
+        removed_threads = 0
+        for t in self.threads.list(include_archived=True):
+            changed = False
+            for ag in list(t.native_sessions.keys()):
+                before_entries = t.native_sessions[ag]
+                after_entries = [e for e in before_entries if (ag, e.get("id")) not in target_set]
+                if len(after_entries) != len(before_entries):
+                    changed = True
+                    if after_entries:
+                        t.native_sessions[ag] = after_entries
+                    else:
+                        t.native_sessions.pop(ag, None)
+            if changed:
+                t.links = [lk for lk in t.links if (lk.get("agent"), lk.get("session_id")) not in target_set]
+                if t.session_count() == 0:
+                    mp = self.threads.meta_path(t.id)
+                    if mp.exists():
+                        mp.unlink()
+                    hdir = self.threads_dir / t.id
+                    if hdir.is_dir():
+                        shutil.rmtree(hdir, ignore_errors=True)
+                    removed_threads += 1
+                else:
+                    self.threads.save(t, touch=False)
+
+        # 4. Delete purged vault/sessions/<agent>/*.md notes
+        deleted_vault_notes = 0
+        for ag, sid in target_set:
+            agent_dir = self.vault_dir / "sessions" / ag
+            if not agent_dir.is_dir():
+                continue
+            safe_sid = re.sub(r"[^A-Za-z0-9._-]+", "-", sid)[:24]
+            short_sid = re.sub(r"[^A-Za-z0-9]+", "", sid)[-8:] or safe_sid[:8]
+            for md in list(agent_dir.glob("*.md")):
+                if f"[{short_sid}].md" in md.name or f"_{safe_sid}.md" in md.name:
+                    try:
+                        # Double check frontmatter session_id matches to avoid short_sid collisions
+                        head = md.read_text(encoding="utf-8", errors="replace")[:500]
+                        if f"session_id: {sid}" in head:
+                            md.unlink()
+                            deleted_vault_notes += 1
+                    except OSError:
+                        pass
+
+        return {
+            "purged_sessions": len(target_set),
+            "deleted_events": deleted_events,
+            "rewritten_logs": rewritten_logs,
+            "removed_threads": removed_threads,
+            "deleted_vault_notes": deleted_vault_notes,
+        }
+
     def append_local_messages(self, messages: List[RawMessage]) -> Tuple[int, List[str], List[Tuple[str, str]]]:
         """Persist redacted local messages to this device's JSONL log and local SQLite."""
         added = 0
         touched_projects: Set[str] = set()
         touched_sessions: Set[Tuple[str, str]] = set()
+        ignored = self.load_ignored_sessions()
         dev_dir = self.events_dir / self.device_id
         dev_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
 
         by_month: Dict[str, List[dict]] = {}
         for msg in messages:
+            if (msg.agent, msg.session_id) in ignored:
+                continue
             cleaned = redact_text(msg.text).strip()
             if not cleaned:
                 continue
@@ -550,6 +690,7 @@ class SyncStore:
         added = 0
         touched_projects: Set[str] = set()
         touched_sessions: Set[Tuple[str, str]] = set()
+        ignored = self.load_ignored_sessions()
         for dev_dir in sorted(self.events_dir.iterdir()):
             if not dev_dir.is_dir() or dev_dir.name.startswith(".") or dev_dir.name in ("memory", "threads"):
                 continue
@@ -576,6 +717,8 @@ class SyncStore:
                         except json.JSONDecodeError:
                             continue
                         if not isinstance(ev, dict) or "event_id" not in ev:
+                            continue
+                        if (ev.get("agent"), ev.get("session_id")) in ignored:
                             continue
                         if self._insert_event_row(ev):
                             added += 1

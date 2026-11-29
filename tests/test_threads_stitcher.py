@@ -300,6 +300,15 @@ class TestThreadsAndStitcher(unittest.TestCase):
                 pack = store.build_handoff_pack()
                 self.assertNotIn("fresh-handoff-999", pack)
                 self.assertIn("现在美国几点钟", pack)
+
+                # Purge junk session and verify it cannot be re-ingested
+                res = store.purge_sessions([("antigravity", "fresh-handoff-999")])
+                self.assertEqual(res["purged_sessions"], 1)
+                self.assertEqual(res["deleted_events"], 1)
+                readded, _, _ = store.append_local_messages([
+                    RawMessage("antigravity", "fresh-handoff-999", "2026-11-29T16:33:00Z", "user", "接力", str(ws_a), "h.jsonl", 2),
+                ])
+                self.assertEqual(readded, 0)
             finally:
                 store.close()
 
