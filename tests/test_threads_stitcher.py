@@ -256,6 +256,39 @@ class TestThreadsAndStitcher(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_major_single_agent_and_pinned_threads_promoted(self):
+        """Major single-agent projects (>=80 msgs) and pinned threads appear in vault/threads/."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store, ws_a, _ = self._seed_store(root)
+            try:
+                msgs = [
+                    RawMessage("claude-host", "navrl-thesis-001", f"2026-05-01T00:{i // 60:02d}:{i % 60:02d}Z", "user" if i % 2 == 0 else "assistant", f"NavRL 强化学习毕设训练第 {i} 轮记录", str(ws_a), "n.jsonl", i + 1)
+                    for i in range(85)
+                ]
+                msgs += [
+                    RawMessage("claude-host", "tiny-chat-002", "2026-05-02T01:00:00Z", "user", "现在美国几点钟", str(ws_a), "t.jsonl", 1),
+                    RawMessage("claude-host", "tiny-chat-002", "2026-05-02T01:00:05Z", "assistant", "美东时间下午一点。", str(ws_a), "t.jsonl", 2),
+                ]
+                store.append_local_messages(msgs)
+                store.rebuild_vault()
+
+                thread_notes = list((store.vault_dir / "threads").glob("*.md"))
+                self.assertEqual(len(thread_notes), 1)
+                self.assertIn("NavRL", thread_notes[0].name)
+
+                # Pinning tiny-chat-002 explicitly promotes it too
+                tiny_t = store.threads.new(
+                    "重要小笔记",
+                    native_sessions={"claude-host": [{"id": "tiny-chat-002", "device": "TestBox", "bound_at": "2026-05-02T01:00:00Z"}]},
+                    last_agent="claude-host",
+                )
+                store.threads.set_pinned(tiny_t.id, True)
+                store.rebuild_vault()
+                self.assertEqual(len(list((store.vault_dir / "threads").glob("*.md"))), 2)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()

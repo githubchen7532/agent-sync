@@ -184,6 +184,11 @@ def main(argv=None):
     p_trename = th_sub.add_parser("rename", help="Rename a Thread and lock its title")
     p_trename.add_argument("thread", help="Thread ID or name")
     p_trename.add_argument("name", help="New unified title")
+    p_tpin = th_sub.add_parser("pin", help="Pin a Thread (or session_id) into long-term vault/threads/")
+    p_tpin.add_argument("ref", help="Thread ID, name, or native session_id prefix")
+    p_tpin.add_argument("--name", help="Optional custom title when pinning")
+    p_tunpin = th_sub.add_parser("unpin", help="Unpin a Thread")
+    p_tunpin.add_argument("thread", help="Thread ID or name")
 
     args = parser.parse_args(argv)
     store = SyncStore()
@@ -355,6 +360,43 @@ def main(argv=None):
                     t = store.threads.rename(args.thread, args.name, lock=True)
                     store.rebuild_vault()
                     print(f"Renamed {t.id} -> {t.name} (locked)")
+                    return 0
+                if args.threads_cmd == "pin":
+                    try:
+                        t = store.threads.get(args.ref)
+                    except ThreadError:
+                        # Allow pinning directly by native session_id prefix!
+                        row = store.conn.execute(
+                            "SELECT agent, session_id, device, MIN(ts) AS first_ts, MAX(ts) AS last_ts FROM events WHERE session_id LIKE ? GROUP BY agent, session_id LIMIT 1",
+                            (f"{args.ref}%",),
+                        ).fetchone()
+                        if row is None:
+                            raise
+                        existing = store.threads.find_by_native(row["agent"], row["session_id"])
+                        if existing is not None:
+                            t = existing
+                        else:
+                            title = args.name or store._clean_fallback_title(row["agent"], row["session_id"])
+                            wss = store.extract_session_workspaces(row["agent"], row["session_id"])
+                            t = store.threads.new(
+                                name=title,
+                                workspaces=wss,
+                                created_at=row["first_ts"],
+                                updated_at=row["last_ts"],
+                                native_sessions={row["agent"]: [{"id": row["session_id"], "device": row["device"], "bound_at": row["first_ts"]}]},
+                                last_agent=row["agent"],
+                                name_locked=bool(args.name),
+                            )
+                    t = store.threads.set_pinned(t.id, True)
+                    if args.name:
+                        t = store.threads.rename(t.id, args.name, lock=True)
+                    store.rebuild_vault()
+                    print(f"Pinned {t.id} ({t.name}) into vault/threads/")
+                    return 0
+                if args.threads_cmd == "unpin":
+                    t = store.threads.set_pinned(args.thread, False)
+                    store.rebuild_vault()
+                    print(f"Unpinned {t.id} ({t.name})")
                     return 0
             except ThreadError as exc:
                 print(f"Error: {exc}", file=sys.stderr)

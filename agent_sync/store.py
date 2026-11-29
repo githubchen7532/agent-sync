@@ -30,6 +30,7 @@ MAX_TEXT_CHARS = 4000
 MAX_LIVE_EVENTS = 30
 MAX_LATEST_EVENTS = 20
 MAX_LIVE_ITEM_CHARS = 1200
+MAJOR_THREAD_MIN_MSGS = 80
 
 EXCLUDED_PROJECT_DIRS = {
     HOME,
@@ -710,12 +711,141 @@ class SyncStore:
             return deduped[-limit:]
         return deduped
 
-    def _is_composite_thread(self, thread: Thread, children_map: Dict[str, List[Thread]]) -> bool:
-        return (
-            thread.session_count() >= 2
+    def _thread_msg_count(self, thread: Thread) -> int:
+        pairs = thread.all_native_pairs()
+        if not pairs:
+            return 0
+        clauses = " OR ".join("(agent = ? AND session_id = ?)" for _ in pairs)
+        params: list = []
+        for ag, sid in pairs:
+            params.extend([ag, sid])
+        row = self.conn.execute(f"SELECT COUNT(*) FROM events WHERE {clauses}", params).fetchone()
+        return int(row[0]) if row else 0
+
+    def _is_composite_thread(
+        self,
+        thread: Thread,
+        children_map: Dict[str, List[Thread]],
+        msg_count: Optional[int] = None,
+        agy_titles: Optional[Dict[str, str]] = None,
+    ) -> bool:
+        """True if this Thread belongs in the long-term `vault/threads/` & `INDEX.md` catalog:
+        - Explicitly pinned (`pinned=True`)
+        - Multi-session (cross-agent or cross-account continuation, >= 2 sessions)
+        - Part of a parent/child fork relationship
+        - Hand-named AGY CLI session
+        - Major historical project (>= MAJOR_THREAD_MIN_MSGS messages)
+        """
+        if (
+            thread.pinned
+            or thread.session_count() >= 2
             or bool(thread.parent_thread_id)
             or bool(children_map.get(thread.id))
+        ):
+            return True
+        if agy_titles is not None:
+            for ag, sid in thread.all_native_pairs():
+                if ag == "antigravity" and sid in agy_titles:
+                    return True
+        cnt = msg_count if msg_count is not None else self._thread_msg_count(thread)
+        return cnt >= MAJOR_THREAD_MIN_MSGS
+
+    def _clean_fallback_title(self, agent: str, session_id: str, title_maps: Optional[dict] = None) -> str:
+        if title_maps is None:
+            title_maps = {
+                "meta": self._load_session_titles(),
+                "agy": load_agy_custom_titles(),
+                "claude": load_claude_custom_titles(),
+                "codex": load_codex_index_titles(),
+            }
+        cand = ""
+        if agent == "antigravity":
+            cand = title_maps["agy"].get(session_id, "")
+        elif agent.startswith("claude"):
+            cand = title_maps["claude"].get(session_id, "")
+        elif agent == "codex":
+            cand = title_maps["codex"].get(session_id, "")
+        if not cand:
+            cand = title_maps["meta"].get((agent, session_id), "")
+        if cand and not cand.startswith("<") and cand.casefold() not in ("claude", "接力", "继续"):
+            return cand
+        rows = self.conn.execute(
+            "SELECT text FROM events WHERE agent = ? AND session_id = ? AND role = 'user' ORDER BY ts ASC LIMIT 12",
+            (agent, session_id),
+        ).fetchall()
+        skip_prefixes = (
+            "<recommended_plugins>",
+            "<external_codex_apps",
+            "<command-message>",
+            "<command-name>",
+            "<send_user_message",
+            "[request interrupted",
+            "this session is being continued from a previous conversation",
+            "# files mentioned by the user:",
         )
+        for r in rows:
+            for ln in r["text"].splitlines():
+                s = re.sub(r"^/[a-z_-]+\s+", "", ln.strip()).strip()
+                low = s.casefold()
+                if not s or len(s) < 3 or low in ("接力", "继续", "继续刚才的", "claude", "hello", "hi", "你好"):
+                    continue
+                if any(low.startswith(p) for p in skip_prefixes) or s.startswith("<"):
+                    continue
+                return s[:48]
+        return cand or session_id[:12]
+
+    def ensure_major_threads(self, title_maps: Optional[dict] = None) -> int:
+        """Ensure every major historical session (>= MAJOR_THREAD_MIN_MSGS) or hand-named AGY session has a Thread."""
+        if title_maps is None:
+            title_maps = {
+                "meta": self._load_session_titles(),
+                "agy": load_agy_custom_titles(),
+                "claude": load_claude_custom_titles(),
+                "codex": load_codex_index_titles(),
+            }
+        existing_map = self.threads.native_index()
+        rows = self.conn.execute(
+            """
+            SELECT agent, session_id, device, MIN(ts) AS first_ts, MAX(ts) AS last_ts, COUNT(*) AS cnt
+            FROM events
+            GROUP BY agent, session_id
+            """
+        ).fetchall()
+        created = 0
+        for r in rows:
+            ag, sid, cnt = r["agent"], r["session_id"], int(r["cnt"])
+            is_agy_named = (ag == "antigravity" and (sid in title_maps["agy"] or (ag, sid) in title_maps["meta"]))
+            if cnt < MAJOR_THREAD_MIN_MSGS and not is_agy_named:
+                continue
+            if (ag, sid) in existing_map:
+                # Fix ugly XML-tag auto-title on unlocked single-session threads if needed
+                tid = existing_map[(ag, sid)]
+                try:
+                    t = self.threads.get(tid)
+                    if not t.name_locked and (
+                        t.name.startswith("<")
+                        or t.name.casefold().startswith("this session is being continued")
+                        or t.name.casefold() in ("claude",)
+                    ):
+                        better = self._clean_fallback_title(ag, sid, title_maps=title_maps)
+                        if better and better != t.name:
+                            t.name = better
+                            self.threads.save(t, touch=False)
+                except ThreadError:
+                    pass
+                continue
+            title = self._clean_fallback_title(ag, sid, title_maps=title_maps)
+            wss = self.extract_session_workspaces(ag, sid)
+            self.threads.new(
+                name=title,
+                workspaces=wss,
+                created_at=r["first_ts"],
+                updated_at=r["last_ts"],
+                native_sessions={ag: [{"id": sid, "device": r["device"], "bound_at": r["first_ts"]}]},
+                last_agent=ag,
+            )
+            created += 1
+        return created
 
     def _thread_note_stem(self, thread: Thread, date_prefix: Optional[str] = None) -> str:
         dp = date_prefix or (thread.updated_at[:10] if len(thread.updated_at) >= 10 else "unknown-date")
@@ -743,7 +873,7 @@ class SyncStore:
                     except OSError:
                         pass
 
-        if not self._is_composite_thread(thread, children_map):
+        if not self._is_composite_thread(thread, children_map, agy_titles=load_agy_custom_titles()):
             _cleanup_old(None)
             return None
 
@@ -1147,9 +1277,10 @@ class SyncStore:
         now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
         children_map = self.threads.children_map()
         if rendered_threads is None:
+            agy_titles = load_agy_custom_titles()
             rendered_threads = []
             for t in self.threads.list(include_archived=False):
-                if not self._is_composite_thread(t, children_map):
+                if not self._is_composite_thread(t, children_map, agy_titles=agy_titles):
                     continue
                 rows = self._fetch_thread_events(t)
                 if not rows:
@@ -1167,7 +1298,7 @@ class SyncStore:
             lines.append("- 待确认归并清单：[[stitch-candidates|跨 Agent 归并候选清单]]")
         lines.extend([
             "",
-            f"## 跨 Agent 长期主题（共 {len(rendered_threads)} 篇）",
+            f"## 长期维护主题与重大项目（共 {len(rendered_threads)} 篇）",
             "",
         ])
         if not rendered_threads:
@@ -1187,8 +1318,8 @@ class SyncStore:
 
         lines.extend([
             "## 目录说明",
-            "- `threads/`：真正跨 Agent 延续（或含分支双链）的长期主题，不再按 Agent 拆分。",
-            "- `sessions/`：按 Agent 原样留底的单场会话原始记录。",
+            "- `threads/`：长期维护主题（包含跨 Agent 延续、分支双链、所有 ≥80 条消息的历史重大项目、AGY 手改名主题及手动 `pin` 主题）。",
+            "- `sessions/`：按 Agent 原样留底的单场会话原始记录（含简短问答）。",
             "- `memory/`：跨设备同步的长期记忆 `MEMORY.md`。",
             "",
         ])
@@ -1212,7 +1343,16 @@ class SyncStore:
                     pass
         self._init_vault_skeleton()
 
-        # 1. Render composite Threads first and build session -> thread_stem link map
+        title_maps = {
+            "meta": self._load_session_titles(),
+            "agy": load_agy_custom_titles(),
+            "claude": load_claude_custom_titles(),
+            "codex": load_codex_index_titles(),
+        }
+        # Ensure all major historical projects (>=80 msgs) and AGY hand-named sessions have Threads
+        self.ensure_major_threads(title_maps=title_maps)
+
+        # 1. Render long-term Threads first and build session -> thread_stem link map
         all_threads = self.threads.list(include_archived=False)
         by_id = {t.id: t for t in self.threads.list(include_archived=True)}
         children_map = self.threads.children_map()
@@ -1240,12 +1380,6 @@ class SyncStore:
                         pass
 
         # 2. Render all individual session archive notes
-        title_maps = {
-            "meta": self._load_session_titles(),
-            "agy": load_agy_custom_titles(),
-            "claude": load_claude_custom_titles(),
-            "codex": load_codex_index_titles(),
-        }
         sessions = self.conn.execute(
             "SELECT DISTINCT agent, session_id FROM events"
         ).fetchall()

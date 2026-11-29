@@ -64,6 +64,7 @@ class Thread:
     parent_thread_id: Optional[str] = None
     links: List[dict] = field(default_factory=list)
     name_locked: bool = False
+    pinned: bool = False
     archived: bool = False
     schema: int = SCHEMA_VERSION
 
@@ -115,6 +116,7 @@ class Thread:
                 parent_thread_id=parent,
                 links=[dict(x) for x in (data.get("links") or []) if isinstance(x, dict)],
                 name_locked=bool(data.get("name_locked", False)),
+                pinned=bool(data.get("pinned", False)),
                 archived=bool(data.get("archived", False)),
                 schema=int(data.get("schema", SCHEMA_VERSION)),
             )
@@ -236,6 +238,11 @@ class ThreadStore:
         t = self.get(ref)
         t.archived = archived
         return self.save(t)
+
+    def set_pinned(self, ref: str, pinned: bool = True) -> Thread:
+        t = self.get(ref)
+        t.pinned = pinned
+        return self.save(t, touch=False)
 
     def add_workspaces(self, ref: str, workspaces: Iterable[str]) -> Thread:
         t = self.get(ref)
@@ -388,6 +395,8 @@ class ThreadStore:
                     target.last_agent = src.last_agent
             if not target.parent_thread_id and src.parent_thread_id and src.parent_thread_id not in source_id_set and src.parent_thread_id != target.id:
                 target.parent_thread_id = src.parent_thread_id
+            if src.pinned:
+                target.pinned = True
 
         if preferred_name and not target.name_locked:
             target.name = clean_name(preferred_name)
