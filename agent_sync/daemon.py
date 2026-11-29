@@ -40,6 +40,8 @@ def _refresh_after_ingest(store: SyncStore, touched_projects: Iterable[str], tou
         store.refresh_session_note(agent, sid, thread_link_map=thread_link_map)
     if tagged_tids:
         store.refresh_vault_index()
+    if sessions_list:
+        store.refresh_timeline()
 
 
 def run_once(store: SyncStore, do_git: bool = True) -> dict:

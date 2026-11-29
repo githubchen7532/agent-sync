@@ -30,7 +30,7 @@ MAX_TEXT_CHARS = 4000
 MAX_LIVE_EVENTS = 30
 MAX_LATEST_EVENTS = 20
 MAX_LIVE_ITEM_CHARS = 1200
-MAJOR_THREAD_MIN_MSGS = 80
+MAJOR_THREAD_MIN_MSGS = 30
 
 EXCLUDED_PROJECT_DIRS = {
     HOME,
@@ -1292,6 +1292,7 @@ class SyncStore:
             "# Agent Knowledge Vault 总览",
             "",
             f"- 更新时间：`{now}`",
+            "- 全部会话时间轴（不分 Agent）：[[TIMELINE|按时间排布的全部会话 TIMELINE.md]]",
             "- 长期记忆：[[memory/MEMORY|全局长期记忆 MEMORY.md]]",
         ]
         if (self.vault_dir / "stitch-candidates.md").is_file():
@@ -1318,12 +1319,110 @@ class SyncStore:
 
         lines.extend([
             "## 目录说明",
-            "- `threads/`：长期维护主题（包含跨 Agent 延续、分支双链、所有 ≥80 条消息的历史重大项目、AGY 手改名主题及手动 `pin` 主题）。",
+            "- `TIMELINE.md`：不分 Agent、按时间倒序排布的全部会话总时间轴。",
+            f"- `threads/`：长期维护主题（包含跨 Agent 延续、分支双链、所有 ≥{MAJOR_THREAD_MIN_MSGS} 条消息的历史项目、AGY 手改名主题及手动 `pin` 主题）。",
             "- `sessions/`：按 Agent 原样留底的单场会话原始记录（含简短问答）。",
             "- `memory/`：跨设备同步的长期记忆 `MEMORY.md`。",
             "",
         ])
         _atomic_write(self.vault_dir / "INDEX.md", "\n".join(lines))
+
+    def refresh_timeline(
+        self,
+        title_maps: Optional[dict] = None,
+        thread_link_map: Optional[Dict[Tuple[str, str], str]] = None,
+    ):
+        """Render agent-agnostic reverse-chronological timeline of ALL sessions in `vault/TIMELINE.md`."""
+        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        if title_maps is None:
+            title_maps = {
+                "meta": self._load_session_titles(),
+                "agy": load_agy_custom_titles(),
+                "claude": load_claude_custom_titles(),
+                "codex": load_codex_index_titles(),
+            }
+        if thread_link_map is None:
+            thread_link_map = {}
+            children_map = self.threads.children_map()
+            agy_titles = title_maps["agy"]
+            for t in self.threads.list(include_archived=False):
+                if not self._is_composite_thread(t, children_map, agy_titles=agy_titles):
+                    continue
+                rows = self._fetch_thread_events(t, limit=1)
+                if not rows:
+                    continue
+                stem = self._thread_note_stem(t, rows[-1]["ts"][:10])
+                for pair in t.all_native_pairs():
+                    thread_link_map[pair] = f"threads/{stem}"
+
+        # Map short_sid -> actual markdown file stem in vault/sessions/<agent>/
+        session_file_map: Dict[Tuple[str, str], str] = {}
+        sessions_root = self.vault_dir / "sessions"
+        if sessions_root.is_dir():
+            for ag_dir in sessions_root.iterdir():
+                if not ag_dir.is_dir():
+                    continue
+                for md in ag_dir.glob("*.md"):
+                    m = re.search(r"\[([A-Za-z0-9_-]{4,24})\]$", md.stem)
+                    if m:
+                        session_file_map[(ag_dir.name, m.group(1))] = md.stem
+
+        rows = self.conn.execute(
+            """
+            SELECT agent, session_id, MIN(ts) AS first_ts, MAX(ts) AS last_ts, COUNT(*) AS msg_count
+            FROM events
+            GROUP BY agent, session_id
+            ORDER BY last_ts DESC
+            """
+        ).fetchall()
+
+        by_month: Dict[str, List[dict]] = {}
+        for r in rows:
+            ag, sid = r["agent"], r["session_id"]
+            month = r["last_ts"][:7] if len(r["last_ts"]) >= 7 else "unknown"
+            safe_sid = re.sub(r"[^A-Za-z0-9._-]+", "-", sid)[:24]
+            short_sid = re.sub(r"[^A-Za-z0-9]+", "", sid)[-8:] or safe_sid[:8]
+            title = self._clean_fallback_title(ag, sid, title_maps=title_maps)
+            file_stem = session_file_map.get((ag, short_sid))
+            sess_link = f"[[sessions/{ag}/{file_stem}\\|{title}]]" if file_stem else title
+            t_path = thread_link_map.get((ag, sid), "")
+            if t_path:
+                t_obj = self.threads.find_by_native(ag, sid)
+                t_label = t_obj.name if t_obj else t_path
+                t_link = f"[[{t_path}\\|{t_label}]]"
+            else:
+                t_link = "—"
+            by_month.setdefault(month, []).append({
+                "last_date": r["last_ts"][:10],
+                "first_date": r["first_ts"][:10],
+                "agent": ag,
+                "sess_link": sess_link,
+                "thread_link": t_link,
+                "msg_count": int(r["msg_count"]),
+            })
+
+        lines = [
+            "# 全部会话时间轴（不分 Agent）",
+            "",
+            f"- 更新时间：`{now}` · 共 **{len(rows)}** 场会话",
+            "- 返回总览：[[INDEX|长期主题总览 INDEX.md]]",
+            "",
+        ]
+        for month in sorted(by_month.keys(), reverse=True):
+            items = by_month[month]
+            lines.extend([
+                f"## {month}（{len(items)} 场）",
+                "",
+                "| 最近日期 | 会话 | Agent | 所属长期主题 | 消息数 |",
+                "|---|---|---|---|---:|",
+            ])
+            for it in items:
+                d_str = it["last_date"] if it["last_date"] == it["first_date"] else f"{it['first_date']} ~ {it['last_date']}"
+                lines.append(
+                    f"| `{d_str}` | {it['sess_link']} | `{it['agent']}` | {it['thread_link']} | {it['msg_count']} |"
+                )
+            lines.append("")
+        _atomic_write(self.vault_dir / "TIMELINE.md", "\n".join(lines).rstrip() + "\n")
 
     def rebuild_vault(self) -> int:
         from .parsers import codex_fork_parents
@@ -1392,8 +1491,9 @@ class SyncStore:
                 thread_link_map=thread_link_map,
             )
 
-        # 3. Refresh INDEX.md, bound repo .agent-sync/, and global latest-context.md
+        # 3. Refresh INDEX.md, TIMELINE.md, bound repo .agent-sync/, and global latest-context.md
         self.refresh_vault_index(rendered_threads=rendered_threads)
+        self.refresh_timeline(title_maps=title_maps, thread_link_map=thread_link_map)
         projects = self.conn.execute(
             "SELECT DISTINCT project_key FROM events WHERE project_key != 'global'"
         ).fetchall()

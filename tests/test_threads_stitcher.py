@@ -286,6 +286,12 @@ class TestThreadsAndStitcher(unittest.TestCase):
                 store.threads.set_pinned(tiny_t.id, True)
                 store.rebuild_vault()
                 self.assertEqual(len(list((store.vault_dir / "threads").glob("*.md"))), 2)
+                timeline = store.vault_dir / "TIMELINE.md"
+                self.assertTrue(timeline.is_file())
+                tl_text = timeline.read_text(encoding="utf-8")
+                self.assertIn("2026-05", tl_text)
+                self.assertIn("NavRL", tl_text)
+                self.assertIn("现在美国几点钟", tl_text)
             finally:
                 store.close()
 
