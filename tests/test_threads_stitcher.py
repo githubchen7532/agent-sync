@@ -292,6 +292,14 @@ class TestThreadsAndStitcher(unittest.TestCase):
                 self.assertIn("2026-05", tl_text)
                 self.assertIn("NavRL", tl_text)
                 self.assertIn("现在美国几点钟", tl_text)
+
+                # Brand-new session containing only "接力" must be skipped (no self-echo!)
+                store.append_local_messages([
+                    RawMessage("antigravity", "fresh-handoff-999", "2026-11-29T16:32:03Z", "user", "接力", str(ws_a), "h.jsonl", 1),
+                ])
+                pack = store.build_handoff_pack()
+                self.assertNotIn("fresh-handoff-999", pack)
+                self.assertIn("现在美国几点钟", pack)
             finally:
                 store.close()
 

@@ -1069,7 +1069,10 @@ class SyncStore:
         codex_titles = load_codex_index_titles()
         meta_titles = self._load_session_titles()
 
-        top = recent_sessions[0]
+        top = next(
+            (s for s in recent_sessions if not self._is_handoff_stub_session(s["agent"], s["session_id"])),
+            recent_sessions[0],
+        )
         active_thread = self.threads.find_by_native(top["agent"], top["session_id"])
 
         def _title_for_sess(s: dict) -> str:
@@ -1580,6 +1583,23 @@ class SyncStore:
         ).fetchall()
         return [dict(r) for r in rows]
 
+    def _is_handoff_stub_session(self, agent: str, session_id: str) -> bool:
+        """True if a brand-new session only contains a bare handoff prompt like '接力'."""
+        rows = self.conn.execute(
+            "SELECT role, text FROM events WHERE agent = ? AND session_id = ? ORDER BY ts ASC LIMIT 4",
+            (agent, session_id),
+        ).fetchall()
+        if not rows or len(rows) > 2:
+            return False
+        user_texts = [r["text"].strip() for r in rows if r["role"] == "user"]
+        if not user_texts:
+            return False
+        for ut in user_texts:
+            low = re.sub(r"\s+", " ", ut).strip().casefold()
+            if not (low in ("接力", "继续", "继续刚才的") or low.startswith("接力 ") or low.startswith("接力:")):
+                return False
+        return True
+
     def build_handoff_pack(
         self,
         project_key: Optional[str] = None,
@@ -1612,10 +1632,13 @@ class SyncStore:
             if rows:
                 chosen_thread = self.threads.find_by_native(rows[-1]["agent"], rows[-1]["session_id"])
         else:
-            recent = self.list_recent_sessions(limit=1)
+            recent = self.list_recent_sessions(limit=10)
             if not recent:
                 return "(No synced conversation history yet.)"
-            top = recent[0]
+            top = next(
+                (s for s in recent if not self._is_handoff_stub_session(s["agent"], s["session_id"])),
+                recent[0],
+            )
             chosen_thread = self.threads.find_by_native(top["agent"], top["session_id"])
             if chosen_thread is not None:
                 rows = self._fetch_thread_events(chosen_thread, limit=limit)
