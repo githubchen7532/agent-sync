@@ -266,12 +266,28 @@ class TestAgentSync(unittest.TestCase):
                 "project_id text NOT NULL DEFAULT '', app_data_dir text NOT NULL DEFAULT '', "
                 "raw_summary blob)"
             )
+            # CLI conversation DB with CLI source enum + protobuf field 25 = 1
+            cli_meta_blob = mod._encode_wire([
+                (3, 2, b"meta-uuid"),
+                (6, 2, b"c-real"),
+                (18, 2, b"default-cli-project"),
+                (25, 0, 1),
+            ])
+            cli_raw_summary = mod._encode_wire([
+                (1, 2, b"hello"),
+                (2, 0, 42),
+                (17, 2, cli_meta_blob),
+                (20, 0, 17),
+                (22, 0, 4),
+                (28, 0, 1),
+            ])
+
             # CLI summary DB: 1 real conversation + 1 empty conversation
             con_cli = sqlite3.connect(str(cli_dir / "conversation_summaries.db"))
             con_cli.execute(schema)
             con_cli.execute(
                 "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                ("c-real", "Old Title", "hello", 42, "2026-12-01 00:00:00+00:00", '["file:///work"]', "IDLE", "", "default-cli-project", "antigravity-cli", b"raw"),
+                ("c-real", "Old Title", "hello", 42, "2026-12-01 00:00:00+00:00", '["file:///work"]', "IDLE", "", "default-cli-project", "antigravity-cli", cli_raw_summary),
             )
             con_cli.execute(
                 "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?)",
@@ -280,30 +296,28 @@ class TestAgentSync(unittest.TestCase):
             con_cli.commit()
             con_cli.close()
 
-            # CLI conversation DB with CLI source enum (e.g. 9)
             c_db = sqlite3.connect(str(cli_dir / "conversations/c-real.db"))
             c_db.execute("CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer)")
+            c_db.execute("CREATE TABLE trajectory_metadata_blob (id text PRIMARY KEY, data blob)")
             c_db.execute("INSERT INTO trajectory_meta VALUES ('t1', 'c-real', 4, 9)")
+            c_db.execute("INSERT INTO trajectory_metadata_blob VALUES ('main', ?)", (cli_meta_blob,))
             c_db.commit()
             c_db.close()
             (cli_dir / "conversations/c-empty.db").write_bytes(b"")
             (cli_dir / "annotations/c-real.pbtxt").write_text('title:"Hand Edited Title"\n', encoding="utf-8")
             (cli_dir / "brain/c-real/.system_generated/logs/transcript.jsonl").write_text("{}\n", encoding="utf-8")
+            (cli_dir / "brain/c-real/notes.md").write_text("# artifact\n", encoding="utf-8")
 
             # Desktop summary DB: 1 Desktop conv + mirrored CLI rows with CORTEX_TRAJECTORY_SOURCE_CLI
             con_app = sqlite3.connect(str(app_dir / "conversation_summaries.db"))
             con_app.execute(schema)
             con_app.execute(
                 "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                ("c-desk", "Desktop Chat", "Desktop Chat", 10, "2026-12-01 01:00:00+00:00", "", "IDLE", "", "outside-of-project", "antigravity", b"d"),
+                ("c-desk", "Desktop Chat", "Desktop Chat", 10, "2026-12-01 01:00:00+00:00", "", "IDLE", "", "outside-of-project", "antigravity", b""),
             )
             con_app.execute(
                 "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                ("c-real", "", "hello", 42, "2026-12-01 00:00:00+00:00", '["file:///work"]', "IDLE", "CORTEX_TRAJECTORY_SOURCE_CLI", "default-cli-project", "antigravity", b"old"),
-            )
-            con_app.execute(
-                "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-                ("c-empty", "", "", 0, "0001-01-01 00:00:00+00:00", '["file:///work"]', "IDLE", "CORTEX_TRAJECTORY_SOURCE_CLI", "default-cli-project", "antigravity", b""),
+                ("c-real", "", "hello", 42, "2026-12-01 00:00:00+00:00", '["file:///work"]', "IDLE", "CORTEX_TRAJECTORY_SOURCE_CLI", "default-cli-project", "antigravity", cli_raw_summary),
             )
             con_app.commit()
             con_app.close()
@@ -311,45 +325,60 @@ class TestAgentSync(unittest.TestCase):
             (app_dir / "annotations/c-desk.pbtxt").write_text('title:"Desktop Chat"\n', encoding="utf-8")
             (app_dir / "agyhub_summaries_proto.pb").write_bytes(b"cache")
 
+            new_cid = mod.desktop_uuid_for_cli("c-real")
+
             # Dry run changes nothing
             dry = mod.migrate(cli_dir, app_dir, backup_root, dry_run=True)
             self.assertEqual(dry["count"], 1)
+            self.assertEqual(dry["conversations"][0]["desktop_id"], new_cid)
             self.assertEqual(dry["conversations"][0]["title"], "Hand Edited Title")
-            self.assertFalse((app_dir / "conversations/c-real.db").exists())
+            self.assertFalse((app_dir / f"conversations/{new_cid}.db").exists())
 
             # Real migration
             res = mod.migrate(cli_dir, app_dir, backup_root, dry_run=False)
             self.assertEqual(res["count"], 1)
-            self.assertEqual(res["pruned_empty_cli_rows"], 1)
-            self.assertTrue((app_dir / "conversations/c-real.db").is_file())
-            self.assertTrue((app_dir / "brain/c-real/.system_generated/logs/transcript.jsonl").is_file())
-            self.assertTrue((app_dir / "annotations/c-real.pbtxt").is_file())
+            self.assertTrue((app_dir / f"conversations/{new_cid}.db").is_file())
+            self.assertTrue((app_dir / f"brain/{new_cid}/notes.md").is_file())
+            self.assertFalse((app_dir / f"brain/{new_cid}/.system_generated/logs/transcript.jsonl").exists())
+            self.assertTrue((app_dir / f"annotations/{new_cid}.pbtxt").is_file())
             self.assertFalse((app_dir / "agyhub_summaries_proto.pb").exists())
 
-            # Verify trajectory_meta.source normalized to 1
-            migrated_db = sqlite3.connect(str(app_dir / "conversations/c-real.db"))
-            self.assertEqual(migrated_db.execute("SELECT source FROM trajectory_meta").fetchone()[0], 1)
+            # Verify trajectory_meta + trajectory_metadata_blob rewritten for Desktop
+            migrated_db = sqlite3.connect(str(app_dir / f"conversations/{new_cid}.db"))
+            self.assertEqual(migrated_db.execute("SELECT cascade_id, source FROM trajectory_meta").fetchone(), (new_cid, 1))
+            patched_blob = migrated_db.execute("SELECT data FROM trajectory_metadata_blob WHERE id='main'").fetchone()[0]
             migrated_db.close()
+            meta_fields = mod._decode_wire(patched_blob)
+            self.assertNotIn(25, [f[0] for f in meta_fields])
+            self.assertIn((6, 2, new_cid.encode("utf-8")), meta_fields)
+            self.assertIn((18, 2, b"outside-of-project"), meta_fields)
 
-            # Verify Desktop summary row updated & empty ghost pruned
+            # Verify Desktop summary row + raw_summary protobuf rewritten
             con_app = sqlite3.connect(str(app_dir / "conversation_summaries.db"))
-            rows = {r[0]: r for r in con_app.execute("SELECT conversation_id, title, source, app_data_dir, project_id FROM conversation_summaries").fetchall()}
+            row = con_app.execute(
+                "SELECT title, source, app_data_dir, project_id, raw_summary FROM conversation_summaries WHERE conversation_id=?",
+                (new_cid,),
+            ).fetchone()
             con_app.close()
-            self.assertEqual(set(rows.keys()), {"c-desk", "c-real"})
-            self.assertEqual(rows["c-real"], ("c-real", "Hand Edited Title", "", "antigravity", "default-cli-project"))
+            self.assertEqual(row[:4], ("Hand Edited Title", "", "antigravity", "outside-of-project"))
+            raw_fields = mod._decode_wire(row[4])
+            self.assertNotIn(20, [f[0] for f in raw_fields])
+            self.assertIn((28, 0, 4), raw_fields)
+            ann_blobs = [f[2] for f in raw_fields if f[0] == 15]
+            self.assertTrue(ann_blobs and b"Hand Edited Title" in ann_blobs[0])
 
             # Rollback restores exact prior state
             restored = mod.restore_backup(app_dir, Path(res["backup_dir"]))
             self.assertEqual(restored["removed_conversations"], 1)
-            self.assertFalse((app_dir / "conversations/c-real.db").exists())
-            self.assertFalse((app_dir / "brain/c-real").exists())
+            self.assertFalse((app_dir / f"conversations/{new_cid}.db").exists())
+            self.assertFalse((app_dir / f"brain/{new_cid}").exists())
             self.assertTrue((app_dir / "conversations/c-desk.db").is_file())
             self.assertTrue((app_dir / "agyhub_summaries_proto.pb").is_file())
             con_app = sqlite3.connect(str(app_dir / "conversation_summaries.db"))
-            restored_rows = {r[0]: r[2] for r in con_app.execute("SELECT conversation_id, title, source FROM conversation_summaries").fetchall()}
+            restored_ids = {r[0] for r in con_app.execute("SELECT conversation_id FROM conversation_summaries").fetchall()}
             con_app.close()
-            self.assertEqual(restored_rows["c-real"], "CORTEX_TRAJECTORY_SOURCE_CLI")
-            self.assertIn("c-empty", restored_rows)
+            self.assertNotIn(new_cid, restored_ids)
+            self.assertIn("c-desk", restored_ids)
 
 
 if __name__ == "__main__":
