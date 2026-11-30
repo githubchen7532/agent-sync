@@ -380,6 +380,46 @@ class TestAgentSync(unittest.TestCase):
             self.assertNotIn(new_cid, restored_ids)
             self.assertIn("c-desk", restored_ids)
 
+    def test_local_timezone_rendering_in_vault(self):
+        from datetime import timezone, timedelta
+        from unittest import mock
+        from agent_sync.parsers import RawMessage
+        from agent_sync import store as store_mod
+
+        tz_beijing = timezone(timedelta(hours=8))
+        with mock.patch.object(store_mod, "_local_tz", return_value=tz_beijing):
+            self.assertEqual(store_mod.format_local_date("2026-11-30T19:07:00Z"), "2026-12-01")
+            self.assertEqual(store_mod.format_local_month("2026-11-30T19:07:00Z"), "2026-12")
+            self.assertEqual(store_mod.format_local_iso("2026-11-30T19:07:00Z"), "2026-12-01T03:07:00")
+            self.assertEqual(store_mod.format_local_display("2026-11-30T19:07:00Z"), "2026-12-01 03:07:00")
+
+            with tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                s = SyncStore(data_dir=root / "data", device_id="dev-tz")
+                try:
+                    msg = RawMessage(
+                        agent="antigravity",
+                        session_id="sess-midnight-12345678",
+                        ts="2026-11-30T19:07:05Z",
+                        role="user",
+                        text="凌晨三点测试时区显示",
+                        cwd=None,
+                    )
+                    s.append_local_messages([msg])
+                    s.rebuild_vault()
+                    files = list((s.vault_dir / "sessions/antigravity").glob("*.md"))
+                    self.assertEqual(len(files), 1)
+                    self.assertTrue(files[0].name.startswith("2026-12-01 "))
+                    content = files[0].read_text(encoding="utf-8")
+                    self.assertIn("started_at: 2026-12-01T03:07:05", content)
+                    self.assertIn("updated_at: 2026-12-01T03:07:05", content)
+                    self.assertIn("### [2026-12-01 03:07:05]", content)
+                    timeline = (s.vault_dir / "TIMELINE.md").read_text(encoding="utf-8")
+                    self.assertIn("## 2026-12（1 场）", timeline)
+                    self.assertIn("| `2026-12-01` |", timeline)
+                finally:
+                    s.close()
+
 
 if __name__ == "__main__":
     unittest.main()

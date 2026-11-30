@@ -83,6 +83,65 @@ HOME_PATH_EXTRACT_RE = re.compile(
 )
 
 
+def _local_tz():
+    return datetime.now().astimezone().tzinfo
+
+
+def _parse_utc_to_local(ts: str) -> Optional[datetime]:
+    if not isinstance(ts, str) or not ts.strip():
+        return None
+    s = ts.strip()
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(_local_tz())
+    except ValueError:
+        return None
+
+
+def format_local_iso(ts: str) -> str:
+    """Format UTC ISO timestamp into Obsidian Date & time YAML value: `YYYY-MM-DDTHH:MM:SS`."""
+    dt = _parse_utc_to_local(ts)
+    if dt is None:
+        return ts
+    return dt.strftime("%Y-%m-%dT%H:%M:%S")
+
+
+def format_local_display(ts: str) -> str:
+    """Format UTC ISO timestamp into readable local timestamp: `YYYY-MM-DD HH:MM:SS`."""
+    dt = _parse_utc_to_local(ts)
+    if dt is None:
+        return ts
+    return dt.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def format_local_date(ts: str, fallback: str = "unknown-date") -> str:
+    """Format UTC ISO timestamp into local date `YYYY-MM-DD`."""
+    dt = _parse_utc_to_local(ts)
+    if dt is None:
+        return ts[:10] if isinstance(ts, str) and len(ts) >= 10 else fallback
+    return dt.strftime("%Y-%m-%d")
+
+
+def format_local_month(ts: str, fallback: str = "unknown") -> str:
+    """Format UTC ISO timestamp into local month `YYYY-MM`."""
+    dt = _parse_utc_to_local(ts)
+    if dt is None:
+        return ts[:7] if isinstance(ts, str) and len(ts) >= 7 else fallback
+    return dt.strftime("%Y-%m")
+
+
+def format_local_now() -> str:
+    """Format current local wall-clock time with UTC offset, e.g. `2026-12-01 03:10 (UTC+08:00)`."""
+    dt = datetime.now().astimezone()
+    off = dt.strftime("%z")
+    tz_label = f"UTC{off[:3]}:{off[3:]}" if len(off) == 5 else (dt.tzname() or "local")
+    return f"{dt.strftime('%Y-%m-%d %H:%M')} ({tz_label})"
+
+
 def get_device_id() -> str:
     override = os.environ.get("AGENT_SYNC_DEVICE")
     raw = override or socket.gethostname() or "linux"
@@ -866,7 +925,7 @@ class SyncStore:
         if not mem_file.exists():
             title = f"# Long-Term Memory — `{project_key}`\n\n" if project_key and project_key != "global" else "# Global Long-Term Memory\n\n"
             mem_file.write_text(title, encoding="utf-8")
-        ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        ts = format_local_now()
         with mem_file.open("a", encoding="utf-8") as fh:
             fh.write(f"\n- [{ts}] ({self.device_id}) {cleaned}\n")
         if project_key and project_key != "global":
@@ -885,11 +944,12 @@ class SyncStore:
         prev_agent: Optional[str] = None
         for r in rows:
             curr_agent = r["agent"]
+            ts_local = format_local_display(r["ts"])
             if show_agent_switches and prev_agent is not None and curr_agent != prev_agent:
                 lines.extend([
                     "---",
                     "",
-                    f"> 🔄 **切换 Agent**：`{prev_agent}` → `{curr_agent}` ({r['ts']})",
+                    f"> 🔄 **切换 Agent**：`{prev_agent}` → `{curr_agent}` ({ts_local})",
                     "",
                 ])
             prev_agent = curr_agent
@@ -897,7 +957,7 @@ class SyncStore:
             body = r["text"].strip()
             if len(body) > max_chars:
                 body = body[:max_chars] + "\n... [truncated]"
-            lines.append(f"### [{r['ts']}] `{curr_agent}` @ `{r['device']}` — **{role_label}**")
+            lines.append(f"### [{ts_local}] `{curr_agent}` @ `{r['device']}` — **{role_label}**")
             lines.append("")
             lines.append(body)
             lines.append("")
@@ -1055,7 +1115,7 @@ class SyncStore:
         return created
 
     def _thread_note_stem(self, thread: Thread, date_prefix: Optional[str] = None) -> str:
-        dp = date_prefix or (thread.updated_at[:10] if len(thread.updated_at) >= 10 else "unknown-date")
+        dp = date_prefix or format_local_date(thread.updated_at)
         return f"{dp} {_safe_filename(thread.name)} [{thread.id}]"
 
     def refresh_thread_note(
@@ -1091,7 +1151,7 @@ class SyncStore:
 
         first = rows[0]
         last = rows[-1]
-        date_prefix = last["ts"][:10] if len(last["ts"]) >= 10 else thread.updated_at[:10]
+        date_prefix = format_local_date(last["ts"], fallback=format_local_date(thread.updated_at))
         stem = self._thread_note_stem(thread, date_prefix=date_prefix)
         note_path = threads_dir / f"{stem}.md"
         _cleanup_old(note_path)
@@ -1112,7 +1172,7 @@ class SyncStore:
         for r in rows:
             if r["agent"] != stage_agent:
                 stage_agent = r["agent"]
-                stage_start = r["ts"][:10]
+                stage_start = format_local_date(r["ts"])
                 stages.append(f"`{stage_agent}` ({stage_start})")
 
         # Build parent/child wikilinks
@@ -1121,13 +1181,13 @@ class SyncStore:
         if thread.parent_thread_id and thread.parent_thread_id in by_id:
             pt = by_id[thread.parent_thread_id]
             p_rows = self._fetch_thread_events(pt, limit=1)
-            p_dp = p_rows[-1]["ts"][:10] if p_rows else pt.updated_at[:10]
+            p_dp = format_local_date(p_rows[-1]["ts"]) if p_rows else format_local_date(pt.updated_at)
             parent_link = f"[[{self._thread_note_stem(pt, p_dp)}|{pt.name}]]"
 
         child_links: List[str] = []
         for ch in children_map.get(thread.id, []):
             c_rows = self._fetch_thread_events(ch, limit=1)
-            c_dp = c_rows[-1]["ts"][:10] if c_rows else ch.updated_at[:10]
+            c_dp = format_local_date(c_rows[-1]["ts"]) if c_rows else format_local_date(ch.updated_at)
             child_links.append(f"[[{self._thread_note_stem(ch, c_dp)}|{ch.name}]]")
 
         yaml_title = thread.name.replace('"', '\\"')
@@ -1150,8 +1210,8 @@ class SyncStore:
             for cl in child_links:
                 lines.append(f'  - "{cl}"')
         lines += [
-            f"started_at: {first['ts']}",
-            f"updated_at: {last['ts']}",
+            f"started_at: {format_local_iso(first['ts'])}",
+            f"updated_at: {format_local_iso(last['ts'])}",
             f"messages: {len(rows)}",
             "---",
             "",
@@ -1175,7 +1235,7 @@ class SyncStore:
 
     def refresh_thread_handoff(self, thread: Thread) -> Path:
         rows = self._fetch_thread_events(thread, limit=MAX_LATEST_EVENTS)
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        now = format_local_now()
         agents = list(dict.fromkeys(r["agent"] for r in rows)) or thread.agents_list()
         lines = [
             f"# Thread Handoff — {thread.name}",
@@ -1184,7 +1244,7 @@ class SyncStore:
             f"- Thread Name: `{thread.name}`",
             f"- Agents: `{', '.join(agents)}`",
             f"- Workspaces: `{', '.join(thread.workspaces) if thread.workspaces else '(none)'}`",
-            f"- Last Synced (UTC): `{now}`",
+            f"- Last Synced: `{now}`",
             "",
             "---",
             "",
@@ -1195,11 +1255,11 @@ class SyncStore:
     def refresh_latest_context(self):
         """Render global ~/.local/share/agent-sync/latest-context.md (Thread-aware, anti-cross-talk)."""
         recent_sessions = self.list_recent_sessions(limit=12)
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        now = format_local_now()
         lines = [
             "# Latest Cross-Agent Context (Global Handoff)",
             "",
-            f"- Last Synced (UTC): `{now}`",
+            f"- Last Synced: `{now}`",
             "",
         ]
         if not recent_sessions:
@@ -1239,7 +1299,7 @@ class SyncStore:
                 f"- Thread Name: `{active_thread.name}`",
                 f"- Agents: `{', '.join(active_thread.agents_list())}`",
                 f"- Workspaces: `{', '.join(active_wss) if active_wss else '(none)'}`",
-                f"- Last Activity: `{top['last_ts']}`",
+                f"- Last Activity: `{format_local_display(top['last_ts'])}`",
                 "",
             ])
         else:
@@ -1250,7 +1310,7 @@ class SyncStore:
                 f"- Title: `{_title_for_sess(top)}`",
                 f"- Session ID: `{top['session_id']}`",
                 f"- Workspaces: `{', '.join(active_wss) if active_wss else '(none)'}`",
-                f"- Last Activity: `{top['last_ts']}`",
+                f"- Last Activity: `{format_local_display(top['last_ts'])}`",
                 "",
             ])
 
@@ -1264,13 +1324,14 @@ class SyncStore:
             if k in shown_keys:
                 continue
             shown_keys.add(k)
+            ts_short = format_local_display(s["last_ts"])[:16]
             if t:
                 lines.append(
-                    f"- `{s['last_ts'][:16]}` | Thread `{t.id}` | **{t.name}** | agents: `{', '.join(t.agents_list())}`"
+                    f"- `{ts_short}` | Thread `{t.id}` | **{t.name}** | agents: `{', '.join(t.agents_list())}`"
                 )
             else:
                 lines.append(
-                    f"- `{s['last_ts'][:16]}` | `{s['agent']}`:`{s['session_id'][:10]}` | **{_title_for_sess(s)}** ({s['msg_count']} msgs)"
+                    f"- `{ts_short}` | `{s['agent']}`:`{s['session_id'][:10]}` | **{_title_for_sess(s)}** ({s['msg_count']} msgs)"
                 )
             shown_count += 1
             if shown_count >= 5:
@@ -1314,12 +1375,12 @@ class SyncStore:
             """,
             (project_key, MAX_LIVE_EVENTS),
         ).fetchall()))
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        now = format_local_now()
         lines = [
             "# Live Cross-Agent & Cross-Device Context",
             "",
             f"- Project Key: `{project_key}`",
-            f"- Last Synced (UTC): `{now}`",
+            f"- Last Synced: `{now}`",
             f"- Entries Shown: {len(rows)}",
             "",
             "---",
@@ -1393,7 +1454,7 @@ class SyncStore:
             rows.append(r)
         first = rows[0]
         last = rows[-1]
-        date_prefix = first["ts"][:10] if len(first["ts"]) >= 10 else "unknown-date"
+        date_prefix = format_local_date(first["ts"])
         safe_sid = re.sub(r"[^A-Za-z0-9._-]+", "-", session_id)[:24]
         short_sid = re.sub(r"[^A-Za-z0-9]+", "", session_id)[-8:] or safe_sid[:8]
 
@@ -1464,8 +1525,8 @@ class SyncStore:
         if forked_from:
             lines.append(f"forked_from: {forked_from}")
         lines += [
-            f"started_at: {first['ts']}",
-            f"updated_at: {last['ts']}",
+            f"started_at: {format_local_iso(first['ts'])}",
+            f"updated_at: {format_local_iso(last['ts'])}",
             f"messages: {len(rows)}",
             "---",
             "",
@@ -1484,7 +1545,7 @@ class SyncStore:
 
     def refresh_vault_index(self, rendered_threads: Optional[List[Tuple[Thread, str, int]]] = None):
         """Render clean top-level `vault/INDEX.md`."""
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        now = format_local_now()
         children_map = self.threads.children_map()
         if rendered_threads is None:
             agy_titles = load_agy_custom_titles()
@@ -1495,7 +1556,7 @@ class SyncStore:
                 rows = self._fetch_thread_events(t)
                 if not rows:
                     continue
-                dp = rows[-1]["ts"][:10]
+                dp = format_local_date(rows[-1]["ts"])
                 rendered_threads.append((t, self._thread_note_stem(t, dp), len(rows)))
 
         lines = [
@@ -1543,7 +1604,7 @@ class SyncStore:
         thread_link_map: Optional[Dict[Tuple[str, str], str]] = None,
     ):
         """Render agent-agnostic reverse-chronological timeline of ALL sessions in `vault/TIMELINE.md`."""
-        now = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        now = format_local_now()
         if title_maps is None:
             title_maps = {
                 "meta": self._load_session_titles(),
@@ -1561,7 +1622,7 @@ class SyncStore:
                 rows = self._fetch_thread_events(t, limit=1)
                 if not rows:
                     continue
-                stem = self._thread_note_stem(t, rows[-1]["ts"][:10])
+                stem = self._thread_note_stem(t, format_local_date(rows[-1]["ts"]))
                 for pair in t.all_native_pairs():
                     thread_link_map[pair] = f"threads/{stem}"
 
@@ -1589,7 +1650,7 @@ class SyncStore:
         by_month: Dict[str, List[dict]] = {}
         for r in rows:
             ag, sid = r["agent"], r["session_id"]
-            month = r["last_ts"][:7] if len(r["last_ts"]) >= 7 else "unknown"
+            month = format_local_month(r["last_ts"])
             safe_sid = re.sub(r"[^A-Za-z0-9._-]+", "-", sid)[:24]
             short_sid = re.sub(r"[^A-Za-z0-9]+", "", sid)[-8:] or safe_sid[:8]
             title = self._clean_fallback_title(ag, sid, title_maps=title_maps)
@@ -1603,8 +1664,8 @@ class SyncStore:
             else:
                 t_link = "—"
             by_month.setdefault(month, []).append({
-                "last_date": r["last_ts"][:10],
-                "first_date": r["first_ts"][:10],
+                "last_date": format_local_date(r["last_ts"]),
+                "first_date": format_local_date(r["first_ts"]),
                 "agent": ag,
                 "sess_link": sess_link,
                 "thread_link": t_link,
