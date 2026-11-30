@@ -1,6 +1,6 @@
 # agent-sync
 
-零第三方运行时依赖的 **跨 Agent（Claude Code / Codex CLI / Antigravity CLI）+ 跨设备（Linux / Windows / macOS）** 实时会话同步与 Obsidian 档案管理系统。
+零第三方运行时依赖的 **跨 Agent（Claude Code / Codex CLI / Antigravity CLI & Desktop）+ 跨设备（Linux / Windows / macOS）** 实时会话同步与 Obsidian 档案管理系统。
 
 - **安全只读旁路**：后台仅以只读方式 tail 本机已落盘的会话日志，自动脱敏常见 API Key / Token / 带密码 URL；不拦截网络、不读取 OAuth 凭据、不修改各家原始工具文件。
 - **跨 Agent 长期主题（Thread）**：自动发现跨 Agent 延续会话（支持 Codex 导入映射、首句匹配、`codex://threads/` 链接、`〔thread: t-...〕` 标记）与 Codex `forked_from_id` 分支双链；支持随时无损 `merge` / `unmerge` / `rename`。
@@ -74,6 +74,11 @@ agent-sync search "关键词"                        # 全文 FTS5 搜索历史�
 agent-sync tail -n 20                             # 查看最近 20 条跨 Agent 对话
 agent-sync pack [--thread <主题>]                 # 复制接力上下文到剪贴板（用于网页版）
 agent-sync remember "一条长期经验"                 # 写入跨设备长期记忆 MEMORY.md
+
+# 可选：离线将 Antigravity CLI 历史会话导入 Antigravity Desktop 左侧栏（需先完全退出两者，自带备份与 --restore 回滚）
+python3 scripts/migrate_agy_cli_to_desktop.py --dry-run
+python3 scripts/migrate_agy_cli_to_desktop.py
+python3 scripts/migrate_agy_cli_to_desktop.py --restore
 ```
 
 ## 运行测试

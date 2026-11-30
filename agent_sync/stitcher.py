@@ -14,7 +14,9 @@ from .threads import Thread, ThreadStore, clean_name, extract_thread_tag
 
 HOME = Path.home().resolve()
 AGY_META_JSON = HOME / ".gemini/antigravity-cli/cache/conversation_metadata.json"
+AGY_DESKTOP_META_JSON = HOME / ".gemini/antigravity/cache/conversation_metadata.json"
 AGY_ANNOTATIONS_DIR = HOME / ".gemini/antigravity-cli/annotations"
+AGY_DESKTOP_ANNOTATIONS_DIR = HOME / ".gemini/antigravity/annotations"
 CODEX_IMPORTS_JSON = HOME / ".codex/external_agent_session_imports.json"
 CODEX_INDEX_JSONL = HOME / ".codex/session_index.jsonl"
 HOST_CLAUDE_PROJECTS = HOME / ".claude/projects"
@@ -134,29 +136,44 @@ def _unescape_pbtxt_str(raw: str) -> str:
 
 
 def load_agy_custom_titles(
-    meta_json: Path = AGY_META_JSON,
-    annotations_dir: Path = AGY_ANNOTATIONS_DIR,
+    meta_json: Optional[Path] = None,
+    annotations_dir: Optional[Path] = None,
 ) -> Dict[str, str]:
-    """Read user-customized AGY CLI conversation titles (read-only)."""
-    titles: Dict[str, str] = {}
-    if meta_json.is_file():
-        try:
-            data = json.loads(meta_json.read_text(encoding="utf-8", errors="replace"))
-            convs = data.get("conversations") if isinstance(data, dict) else {}
-            if isinstance(convs, dict):
-                for cid, entry in convs.items():
-                    if not isinstance(entry, dict):
-                        continue
-                    summary = entry.get("summary") or {}
-                    title = str(summary.get("Title") or "").strip()
-                    if title:
-                        titles[str(cid)] = title
-        except (OSError, ValueError):
-            pass
+    """Read user-customized Antigravity CLI & Desktop conversation titles (read-only).
 
-    if annotations_dir.is_dir():
-        for p in annotations_dir.glob("*.pbtxt"):
+    When the same conversation exists in both CLI and Desktop annotations dirs,
+    the more recently modified ``.pbtxt`` file wins.
+    """
+    titles: Dict[str, str] = {}
+    meta_paths = [meta_json] if meta_json is not None else [AGY_META_JSON, AGY_DESKTOP_META_JSON]
+    for mp in meta_paths:
+        if mp.is_file():
             try:
+                data = json.loads(mp.read_text(encoding="utf-8", errors="replace"))
+                convs = data.get("conversations") if isinstance(data, dict) else {}
+                if isinstance(convs, dict):
+                    for cid, entry in convs.items():
+                        if not isinstance(entry, dict):
+                            continue
+                        summary = entry.get("summary") or {}
+                        title = str(summary.get("Title") or "").strip()
+                        if title:
+                            titles[str(cid)] = title
+            except (OSError, ValueError):
+                pass
+
+    ann_dirs = (
+        [annotations_dir]
+        if annotations_dir is not None
+        else [AGY_ANNOTATIONS_DIR, AGY_DESKTOP_ANNOTATIONS_DIR]
+    )
+    ann_candidates: Dict[str, Tuple[float, str]] = {}
+    for adir in ann_dirs:
+        if not adir.is_dir():
+            continue
+        for p in adir.glob("*.pbtxt"):
+            try:
+                mtime = p.stat().st_mtime
                 raw = p.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
@@ -164,7 +181,11 @@ def load_agy_custom_titles(
             if m:
                 t = _unescape_pbtxt_str(m.group(1)).strip()
                 if t:
-                    titles[p.stem] = t
+                    prev = ann_candidates.get(p.stem)
+                    if prev is None or mtime >= prev[0]:
+                        ann_candidates[p.stem] = (mtime, t)
+    for cid, (_mtime, t) in ann_candidates.items():
+        titles[cid] = t
     return titles
 
 

@@ -155,6 +155,202 @@ class TestAgentSync(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_antigravity_cli_and_desktop_discovery_and_titles(self):
+        import os
+        from unittest import mock
+        from agent_sync import parsers, stitcher
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cli_brain = root / ".gemini/antigravity-cli/brain"
+            app_brain = root / ".gemini/antigravity/brain"
+            cli_ann = root / ".gemini/antigravity-cli/annotations"
+            app_ann = root / ".gemini/antigravity/annotations"
+            for d in (
+                cli_brain / "conv-cli-only/.system_generated/logs",
+                cli_brain / "conv-shared/.system_generated/logs",
+                app_brain / "conv-shared/.system_generated/logs",
+                app_brain / "conv-app-only/.system_generated/logs",
+                cli_ann,
+                app_ann,
+            ):
+                d.mkdir(parents=True, exist_ok=True)
+
+            sample_line = (
+                json.dumps(
+                    {
+                        "type": "USER_INPUT",
+                        "source": "USER_EXPLICIT",
+                        "created_at": "2026-12-01T00:00:00Z",
+                        "content": "<USER_REQUEST>hello desktop</USER_REQUEST>",
+                    }
+                )
+                + "\n"
+            )
+            (cli_brain / "conv-cli-only/.system_generated/logs/transcript.jsonl").write_text(sample_line, encoding="utf-8")
+            (cli_brain / "conv-shared/.system_generated/logs/transcript.jsonl").write_text(sample_line, encoding="utf-8")
+            (app_brain / "conv-shared/.system_generated/logs/transcript.jsonl").write_text(sample_line, encoding="utf-8")
+            (app_brain / "conv-app-only/.system_generated/logs/transcript.jsonl").write_text(sample_line, encoding="utf-8")
+
+            p_cli = cli_ann / "conv-shared.pbtxt"
+            p_app = app_ann / "conv-shared.pbtxt"
+            p_cli.write_text('title:"Old CLI Title"\n', encoding="utf-8")
+            p_app.write_text('title:"New Desktop Title"\n', encoding="utf-8")
+            os.utime(p_cli, (1000, 1000))
+            os.utime(p_app, (2000, 2000))
+            (app_ann / "conv-app-only.pbtxt").write_text('title:"Desktop Only"\n', encoding="utf-8")
+
+            with mock.patch.object(parsers, "ANTIGRAVITY_BRAIN_DIR", cli_brain), \
+                 mock.patch.object(parsers, "ANTIGRAVITY_DESKTOP_BRAIN_DIR", app_brain), \
+                 mock.patch.object(parsers, "HOST_CLAUDE_PROJECTS", root / "none"), \
+                 mock.patch.object(parsers, "ISO_ROOT", root / "none2"), \
+                 mock.patch.object(parsers, "CODEX_SESSIONS_DIR", root / "none3"), \
+                 mock.patch.object(parsers, "CODEX_ARCHIVED_DIR", root / "none4"):
+                sources = parsers.discover_sources()
+                sids = sorted(sid for _k, _p, sid, _m in sources)
+                self.assertEqual(sids, ["conv-app-only", "conv-cli-only", "conv-shared", "conv-shared"])
+
+                # Deduplication when same transcript exists in both CLI & Desktop brain dirs
+                data_dir = root / "data"
+                store = SyncStore(data_dir=data_dir, device_id="dev-test")
+                try:
+                    cwds = {}
+                    total_added = 0
+                    for kind, path, sid, mode in sources:
+                        msgs, _, _ = parse_file_incremental(kind, path, sid, mode, 0, 0, cwds)
+                        added, _, _ = store.append_local_messages(msgs)
+                        total_added += added
+                    self.assertEqual(total_added, 3)
+                finally:
+                    store.close()
+
+            with mock.patch.object(stitcher, "AGY_META_JSON", root / "none.json"), \
+                 mock.patch.object(stitcher, "AGY_DESKTOP_META_JSON", root / "none2.json"), \
+                 mock.patch.object(stitcher, "AGY_ANNOTATIONS_DIR", cli_ann), \
+                 mock.patch.object(stitcher, "AGY_DESKTOP_ANNOTATIONS_DIR", app_ann):
+                titles = stitcher.load_agy_custom_titles()
+                self.assertEqual(titles["conv-shared"], "New Desktop Title")
+                self.assertEqual(titles["conv-app-only"], "Desktop Only")
+
+    def test_migrate_agy_cli_to_desktop_and_restore(self):
+        import importlib.util
+        import sqlite3
+
+        script_path = Path(__file__).resolve().parent.parent / "scripts/migrate_agy_cli_to_desktop.py"
+        spec = importlib.util.spec_from_file_location("migrate_agy_cli_to_desktop", script_path)
+        mod = importlib.util.module_from_spec(spec)
+        assert spec.loader is not None
+        spec.loader.exec_module(mod)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            cli_dir = root / "antigravity-cli"
+            app_dir = root / "antigravity"
+            backup_root = root / "backups"
+            for d in (
+                cli_dir / "conversations",
+                cli_dir / "annotations",
+                cli_dir / "brain/c-real/.system_generated/logs",
+                app_dir / "conversations",
+                app_dir / "annotations",
+                app_dir / "brain/c-desk",
+            ):
+                d.mkdir(parents=True, exist_ok=True)
+
+            schema = (
+                "CREATE TABLE conversation_summaries ("
+                "conversation_id text PRIMARY KEY, title text NOT NULL DEFAULT '', "
+                "preview text NOT NULL DEFAULT '', step_count integer NOT NULL DEFAULT 0, "
+                "last_modified_time datetime NOT NULL DEFAULT '', workspace_uris text NOT NULL DEFAULT '', "
+                "status text NOT NULL DEFAULT '', source text NOT NULL DEFAULT '', "
+                "project_id text NOT NULL DEFAULT '', app_data_dir text NOT NULL DEFAULT '', "
+                "raw_summary blob)"
+            )
+            # CLI summary DB: 1 real conversation + 1 empty conversation
+            con_cli = sqlite3.connect(str(cli_dir / "conversation_summaries.db"))
+            con_cli.execute(schema)
+            con_cli.execute(
+                "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                ("c-real", "Old Title", "hello", 42, "2026-12-01 00:00:00+00:00", '["file:///work"]', "IDLE", "", "default-cli-project", "antigravity-cli", b"raw"),
+            )
+            con_cli.execute(
+                "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                ("c-empty", "", "", 0, "0001-01-01 00:00:00+00:00", '["file:///work"]', "IDLE", "", "default-cli-project", "antigravity-cli", b""),
+            )
+            con_cli.commit()
+            con_cli.close()
+
+            # CLI conversation DB with CLI source enum (e.g. 9)
+            c_db = sqlite3.connect(str(cli_dir / "conversations/c-real.db"))
+            c_db.execute("CREATE TABLE trajectory_meta (trajectory_id text PRIMARY KEY, cascade_id text, trajectory_type integer, source integer)")
+            c_db.execute("INSERT INTO trajectory_meta VALUES ('t1', 'c-real', 4, 9)")
+            c_db.commit()
+            c_db.close()
+            (cli_dir / "conversations/c-empty.db").write_bytes(b"")
+            (cli_dir / "annotations/c-real.pbtxt").write_text('title:"Hand Edited Title"\n', encoding="utf-8")
+            (cli_dir / "brain/c-real/.system_generated/logs/transcript.jsonl").write_text("{}\n", encoding="utf-8")
+
+            # Desktop summary DB: 1 Desktop conv + mirrored CLI rows with CORTEX_TRAJECTORY_SOURCE_CLI
+            con_app = sqlite3.connect(str(app_dir / "conversation_summaries.db"))
+            con_app.execute(schema)
+            con_app.execute(
+                "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                ("c-desk", "Desktop Chat", "Desktop Chat", 10, "2026-12-01 01:00:00+00:00", "", "IDLE", "", "outside-of-project", "antigravity", b"d"),
+            )
+            con_app.execute(
+                "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                ("c-real", "", "hello", 42, "2026-12-01 00:00:00+00:00", '["file:///work"]', "IDLE", "CORTEX_TRAJECTORY_SOURCE_CLI", "default-cli-project", "antigravity", b"old"),
+            )
+            con_app.execute(
+                "INSERT INTO conversation_summaries VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+                ("c-empty", "", "", 0, "0001-01-01 00:00:00+00:00", '["file:///work"]', "IDLE", "CORTEX_TRAJECTORY_SOURCE_CLI", "default-cli-project", "antigravity", b""),
+            )
+            con_app.commit()
+            con_app.close()
+            (app_dir / "conversations/c-desk.db").write_bytes(b"desk")
+            (app_dir / "annotations/c-desk.pbtxt").write_text('title:"Desktop Chat"\n', encoding="utf-8")
+            (app_dir / "agyhub_summaries_proto.pb").write_bytes(b"cache")
+
+            # Dry run changes nothing
+            dry = mod.migrate(cli_dir, app_dir, backup_root, dry_run=True)
+            self.assertEqual(dry["count"], 1)
+            self.assertEqual(dry["conversations"][0]["title"], "Hand Edited Title")
+            self.assertFalse((app_dir / "conversations/c-real.db").exists())
+
+            # Real migration
+            res = mod.migrate(cli_dir, app_dir, backup_root, dry_run=False)
+            self.assertEqual(res["count"], 1)
+            self.assertEqual(res["pruned_empty_cli_rows"], 1)
+            self.assertTrue((app_dir / "conversations/c-real.db").is_file())
+            self.assertTrue((app_dir / "brain/c-real/.system_generated/logs/transcript.jsonl").is_file())
+            self.assertTrue((app_dir / "annotations/c-real.pbtxt").is_file())
+            self.assertFalse((app_dir / "agyhub_summaries_proto.pb").exists())
+
+            # Verify trajectory_meta.source normalized to 1
+            migrated_db = sqlite3.connect(str(app_dir / "conversations/c-real.db"))
+            self.assertEqual(migrated_db.execute("SELECT source FROM trajectory_meta").fetchone()[0], 1)
+            migrated_db.close()
+
+            # Verify Desktop summary row updated & empty ghost pruned
+            con_app = sqlite3.connect(str(app_dir / "conversation_summaries.db"))
+            rows = {r[0]: r for r in con_app.execute("SELECT conversation_id, title, source, app_data_dir, project_id FROM conversation_summaries").fetchall()}
+            con_app.close()
+            self.assertEqual(set(rows.keys()), {"c-desk", "c-real"})
+            self.assertEqual(rows["c-real"], ("c-real", "Hand Edited Title", "", "antigravity", "default-cli-project"))
+
+            # Rollback restores exact prior state
+            restored = mod.restore_backup(app_dir, Path(res["backup_dir"]))
+            self.assertEqual(restored["removed_conversations"], 1)
+            self.assertFalse((app_dir / "conversations/c-real.db").exists())
+            self.assertFalse((app_dir / "brain/c-real").exists())
+            self.assertTrue((app_dir / "conversations/c-desk.db").is_file())
+            self.assertTrue((app_dir / "agyhub_summaries_proto.pb").is_file())
+            con_app = sqlite3.connect(str(app_dir / "conversation_summaries.db"))
+            restored_rows = {r[0]: r[2] for r in con_app.execute("SELECT conversation_id, title, source FROM conversation_summaries").fetchall()}
+            con_app.close()
+            self.assertEqual(restored_rows["c-real"], "CORTEX_TRAJECTORY_SOURCE_CLI")
+            self.assertIn("c-empty", restored_rows)
+
 
 if __name__ == "__main__":
     unittest.main()

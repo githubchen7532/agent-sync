@@ -13,6 +13,7 @@ CLAUDE_GUARD_DIR = HOME / ".claude-guard"
 CODEX_SESSIONS_DIR = HOME / ".codex/sessions"
 CODEX_ARCHIVED_DIR = HOME / ".codex/archived_sessions"
 ANTIGRAVITY_BRAIN_DIR = HOME / ".gemini/antigravity-cli/brain"
+ANTIGRAVITY_DESKTOP_BRAIN_DIR = HOME / ".gemini/antigravity/brain"
 
 USER_REQ_RE = re.compile(r"<USER_REQUEST>\s*(.*?)\s*</USER_REQUEST>", re.DOTALL)
 PATH_HINT_RE = re.compile(r"/home/[^/\s\"'`]+/([^/\s\"'`.][^/\s\"'`]*)")
@@ -364,14 +365,15 @@ def discover_sources() -> List[Tuple[str, Path, str, str]]:
                         continue
                     sources.append(("codex", path, tid, ff or ""))
 
-    # 3. Antigravity transcripts
-    if ANTIGRAVITY_BRAIN_DIR.is_dir():
-        for conv_dir in ANTIGRAVITY_BRAIN_DIR.iterdir():
-            if not conv_dir.is_dir():
-                continue
-            tpath = conv_dir / ".system_generated/logs/transcript.jsonl"
-            if tpath.is_file():
-                sources.append(("antigravity", tpath, conv_dir.name, ""))
+    # 3. Antigravity transcripts (CLI + Desktop App)
+    for brain_dir in (ANTIGRAVITY_BRAIN_DIR, ANTIGRAVITY_DESKTOP_BRAIN_DIR):
+        if brain_dir.is_dir():
+            for conv_dir in brain_dir.iterdir():
+                if not conv_dir.is_dir():
+                    continue
+                tpath = conv_dir / ".system_generated/logs/transcript.jsonl"
+                if tpath.is_file():
+                    sources.append(("antigravity", tpath, conv_dir.name, ""))
 
     return sources
 
