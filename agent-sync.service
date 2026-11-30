@@ -1,19 +1,16 @@
 [Unit]
-Description=Cross-agent and cross-device real-time session sync daemon
+Description=Cross-agent & cross-device real-time session sync daemon (agent-sync)
 After=network-online.target
 
 [Service]
 Type=simple
-ExecStart=/home/universe/.local/bin/agent-sync run
+ExecStart=%h/.local/bin/agent-sync run
 Restart=always
 RestartSec=3
-Environment=HOME=/home/universe
-Environment=PATH=/home/universe/.local/bin:/usr/local/bin:/usr/bin:/bin
-Environment=http_proxy=http://127.0.0.1:7890
-Environment=https_proxy=http://127.0.0.1:7890
-Environment=HTTP_PROXY=http://127.0.0.1:7890
-Environment=HTTPS_PROXY=http://127.0.0.1:7890
-Environment=NO_PROXY=localhost,127.0.0.1,::1
+Environment=PYTHONUNBUFFERED=1
+# Optional: uncomment and adjust if your environment requires a local proxy for GitHub sync
+# Environment=http_proxy=http://127.0.0.1:7890
+# Environment=https_proxy=http://127.0.0.1:7890
 
 [Install]
 WantedBy=default.target

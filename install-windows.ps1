@@ -1,10 +1,14 @@
 ﻿param(
-    [string]$EventsRepo = "https://github.com/githubchen7532/agent-sync-events.git",
+    [string]$EventsRepo = "",
     [switch]$SkipAutostart
 )
 
 $ErrorActionPreference = "Stop"
 [Console]::OutputEncoding = [System.Text.Encoding]::UTF8
+
+if (-not $EventsRepo) {
+    $EventsRepo = Read-Host "Enter your PRIVATE events Git repo URL (e.g. https://github.com/<you>/agent-sync-events.git, leave empty for local-only)"
+}
 
 $RepoRoot = (Resolve-Path $PSScriptRoot).Path
 $PythonCmd = (Get-Command python -ErrorAction SilentlyContinue)
@@ -57,8 +61,12 @@ git config --global core.excludesfile "$GitIgnoreFile"
 
 Write-Host "[3/6] Connecting private events repo & pulling history ..."
 $env:PYTHONPATH = $RepoRoot
-& $PythonExe -m agent_sync.cli init-remote $EventsRepo
-& $PythonExe -m agent_sync.cli sync-now
+if ($EventsRepo -and $EventsRepo.Trim()) {
+    & $PythonExe -m agent_sync.cli init-remote $EventsRepo.Trim()
+} else {
+    Write-Host "  No remote repo provided; initializing local-only vault."
+}
+& $PythonExe -m agent_sync.cli sync-now --no-git
 & $PythonExe -m agent_sync.cli rebuild-vault
 
 Write-Host "[4/6] Configuring handoff ('接力') rules and MCP for Claude, Codex, and Antigravity ..."

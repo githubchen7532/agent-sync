@@ -263,7 +263,7 @@ class TestThreadsAndStitcher(unittest.TestCase):
             store, ws_a, _ = self._seed_store(root)
             try:
                 msgs = [
-                    RawMessage("claude-host", "navrl-thesis-001", f"2026-05-01T00:{i // 60:02d}:{i % 60:02d}Z", "user" if i % 2 == 0 else "assistant", f"NavRL 强化学习毕设训练第 {i} 轮记录", str(ws_a), "n.jsonl", i + 1)
+                    RawMessage("claude-host", "rl-project-001", f"2026-05-01T00:{i // 60:02d}:{i % 60:02d}Z", "user" if i % 2 == 0 else "assistant", f"RL-Sim 强化学习训练第 {i} 轮记录", str(ws_a), "n.jsonl", i + 1)
                     for i in range(85)
                 ]
                 msgs += [
@@ -275,7 +275,7 @@ class TestThreadsAndStitcher(unittest.TestCase):
 
                 thread_notes = list((store.vault_dir / "threads").glob("*.md"))
                 self.assertEqual(len(thread_notes), 1)
-                self.assertIn("NavRL", thread_notes[0].name)
+                self.assertIn("RL-Sim", thread_notes[0].name)
 
                 # Pinning tiny-chat-002 explicitly promotes it too
                 tiny_t = store.threads.new(
@@ -290,7 +290,7 @@ class TestThreadsAndStitcher(unittest.TestCase):
                 self.assertTrue(timeline.is_file())
                 tl_text = timeline.read_text(encoding="utf-8")
                 self.assertIn("2026-05", tl_text)
-                self.assertIn("NavRL", tl_text)
+                self.assertIn("RL-Sim", tl_text)
                 self.assertIn("现在美国几点钟", tl_text)
 
                 # Brand-new session containing only "接力" must be skipped (no self-echo!)

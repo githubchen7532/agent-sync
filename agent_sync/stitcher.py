@@ -463,7 +463,7 @@ def _match_topic_keywords(query_text: str, candidate_info: dict) -> Tuple[int, L
     bad_zh_chars = set("的了个是在和中里那这有把给让我你要他她它都也就会吧呢吗啊哦")
     hits: List[str] = []
     score = 0
-    # English tokens >= 4 chars (e.g., vovio, ego-planner, navrl)
+    # English tokens >= 4 chars (e.g., pytorch, planner, benchmark)
     for tok in set(re.findall(r"[a-z][a-z0-9_-]{3,}", q)):
         if tok in stop_en:
             continue
