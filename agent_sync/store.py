@@ -81,6 +81,44 @@ GIT_URL_RE = re.compile(
 HOME_PATH_EXTRACT_RE = re.compile(
     r"(?:/home/[^/\s\"'`<>|()]+|~/)/?([^\s\"'`<>|():,;]+)"
 )
+HANDOFF_RECAP_LINE_RE = re.compile(
+    r"^\s*[-*•]\s*`?\[(?:\d{4}-)?\d{2}-\d{2}\s+\d{2}:\d{2}(?::\d{2})?\]`?.*$"
+)
+HANDOFF_RECAP_HEADER_RE = re.compile(
+    r"^\s*(?:#{1,4}\s*|\*{1,2})?(?:最近(?:聊天|对话|交互|同步)?记录|历史(?:聊天|对话)记录|Recent\s+(?:Turns|Messages|Conversation))[:：]?\*{0,2}\s*$",
+    re.IGNORECASE,
+)
+
+
+def filter_handoff_recap_for_storage(text: str) -> Tuple[Optional[str], Optional[str]]:
+    """Detect assistant handoff-recap replies (carrying `〔thread: t-...〕` + >=2 timestamped
+    recap bullets). Returns ``(text_to_store_or_None, extracted_thread_id)``.
+
+    - Pure handoff recap replies (no code blocks) return ``(None, tid)`` so the session
+      still auto-binds to ``tid`` without polluting remote JSONL logs, Obsidian threads,
+      or future handoff context with duplicated history.
+    - Mixed replies containing real code/work strip only the recap bullet block and keep
+      the substantive work.
+    """
+    tid = extract_thread_tag(text)
+    if not tid:
+        return text, None
+    lines = text.splitlines()
+    recap_indices = {i for i, ln in enumerate(lines) if HANDOFF_RECAP_LINE_RE.match(ln)}
+    if len(recap_indices) < 2:
+        return text, tid
+    if "```" not in text:
+        return None, tid
+
+    kept: List[str] = []
+    for i, ln in enumerate(lines):
+        if i in recap_indices:
+            continue
+        if HANDOFF_RECAP_HEADER_RE.match(ln):
+            continue
+        kept.append(ln)
+    stripped = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+    return (stripped or None), tid
 
 
 def _local_tz():
@@ -708,6 +746,17 @@ class SyncStore:
             cleaned = redact_text(msg.text).strip()
             if not cleaned:
                 continue
+            if msg.role == "assistant":
+                cleaned_for_store, handoff_tid = filter_handoff_recap_for_storage(cleaned)
+                if handoff_tid:
+                    self._bind_session_by_thread_tag(
+                        msg.agent, msg.session_id, self.device_id, msg.ts, handoff_tid
+                    )
+                if cleaned_for_store is None:
+                    # Pure handoff recap: already shown to user & bound to Thread; skip persisting
+                    # so remote events/*.jsonl and Obsidian vault stay free of duplicated history.
+                    continue
+                cleaned = cleaned_for_store
             if len(cleaned) > MAX_TEXT_CHARS:
                 cleaned = cleaned[:MAX_TEXT_CHARS] + "\n... [truncated]"
             project_key, local_path = canonical_project_key(msg.cwd)
@@ -851,6 +900,44 @@ class SyncStore:
 
         return found[:8]
 
+    def _bind_session_by_thread_tag(
+        self,
+        agent: str,
+        sid: str,
+        device: str,
+        ts: str,
+        tid: str,
+    ) -> Optional[str]:
+        """Bind (agent, sid) to Thread `tid` if valid; returns `tid` when a new binding/merge occurred."""
+        try:
+            t = self.threads.get(tid)
+        except ThreadError:
+            return None
+        owner = self.threads.find_by_native(agent, sid)
+        if owner is None:
+            self.threads.bind_native(
+                t.id,
+                agent,
+                sid,
+                device=device,
+                reason="handoff_tag",
+                confidence="high",
+                bound_at=ts,
+                touch=True,
+            )
+            wss = self.extract_session_workspaces(agent, sid)
+            if wss:
+                self.threads.add_workspaces(t.id, wss)
+            if agent == "codex":
+                sync_codex_thread_name(sid, t.name)
+            return t.id
+        if owner.id != t.id and owner.session_count() == 1:
+            self.threads.merge(t.id, [owner.id], reason="handoff_tag", confidence="high")
+            if agent == "codex":
+                sync_codex_thread_name(sid, t.name)
+            return t.id
+        return None
+
     def process_thread_tags(self, sessions_to_check: Iterable[Tuple[str, str]]) -> List[str]:
         """Inspect recent messages for `〔thread: t-...〕` handoff tags and auto-bind to Thread."""
         touched_tids: Set[str] = set()
@@ -868,35 +955,13 @@ class SyncStore:
                 tid = extract_thread_tag(r["text"])
                 if not tid:
                     continue
-                try:
-                    t = self.threads.get(tid)
-                except ThreadError:
-                    continue
-                owner = self.threads.find_by_native(agent, sid)
-                if owner is None:
-                    self.threads.bind_native(
-                        t.id,
-                        agent,
-                        sid,
-                        device=r["device"],
-                        reason="handoff_tag",
-                        confidence="high",
-                        bound_at=r["ts"],
-                        touch=True,
-                    )
-                    wss = self.extract_session_workspaces(agent, sid)
-                    if wss:
-                        self.threads.add_workspaces(t.id, wss)
-                    if agent == "codex":
-                        sync_codex_thread_name(sid, t.name)
-                    touched_tids.add(t.id)
-                elif owner.id != t.id:
-                    # Merge a freshly auto-created single-session thread into the tagged thread
-                    if owner.session_count() == 1:
-                        self.threads.merge(t.id, [owner.id], reason="handoff_tag", confidence="high")
-                        if agent == "codex":
-                            sync_codex_thread_name(sid, t.name)
-                        touched_tids.add(t.id)
+                bound = self._bind_session_by_thread_tag(agent, sid, r["device"], r["ts"], tid)
+                if bound:
+                    touched_tids.add(bound)
+                else:
+                    owner = self.threads.find_by_native(agent, sid)
+                    if owner is not None and owner.id == tid:
+                        touched_tids.add(tid)
                 break
         return sorted(touched_tids)
 

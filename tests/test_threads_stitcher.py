@@ -312,6 +312,50 @@ class TestThreadsAndStitcher(unittest.TestCase):
             finally:
                 store.close()
 
+    def test_handoff_recap_binds_thread_without_polluting_events(self):
+        """Assistant 4-6 turn handoff recap must auto-bind Thread WITHOUT duplicating history into events/Obsidian."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            store, ws_a, _ = self._seed_store(root)
+            try:
+                store.append_local_messages([
+                    RawMessage("antigravity", "orig-1111", "2026-12-01T01:00:00Z", "user", "把 Obsidian 改成北京时间", str(ws_a), "a.jsonl", 1),
+                    RawMessage("antigravity", "orig-1111", "2026-12-01T01:02:00Z", "assistant", "已改为本地时区并重刷 vault。", str(ws_a), "a.jsonl", 2),
+                ])
+                t = store.threads.new(
+                    "AI工具链基建",
+                    native_sessions={"antigravity": [{"id": "orig-1111", "device": "TestBox", "bound_at": "2026-12-01T01:00:00Z"}]},
+                )
+
+                recap_reply = (
+                    "**最近聊天记录：**\n"
+                    "- [12-01 09:00] antigravity（我）：把 Obsidian 改成北京时间\n"
+                    "- [12-01 09:02] antigravity（助手）：已改为本地时区并重刷 vault。\n"
+                    "- [12-01 09:05] antigravity（我）：确认删除会话不删远程\n"
+                    "- [12-01 09:06] antigravity（助手）：已确认 append-only 留底。\n\n"
+                    "当前进度已完成，接下来继续处理下一步。\n\n"
+                    f"〔thread: {t.id}〕"
+                )
+                added, _, _ = store.append_local_messages([
+                    RawMessage("codex", "handoff-2222", "2026-12-01T02:00:00Z", "user", "接力 AI工具链基建", str(ws_a), "b.jsonl", 1),
+                    RawMessage("codex", "handoff-2222", "2026-12-01T02:00:05Z", "assistant", recap_reply, str(ws_a), "b.jsonl", 2),
+                    RawMessage("codex", "handoff-2222", "2026-12-01T02:01:00Z", "user", "现在帮我写一个同步状态脚本", str(ws_a), "b.jsonl", 3),
+                ])
+                # Recap reply must NOT be written into events/index.db
+                self.assertEqual(added, 2)
+                # Thread binding MUST have happened automatically from the tag!
+                updated_t = store.threads.get(t.id)
+                self.assertEqual(updated_t.session_count(), 2)
+                self.assertEqual(store.threads.find_by_native("codex", "handoff-2222").id, t.id)
+
+                # Remote JSONL must not contain the duplicated recap lines
+                jsonl_text = (store.events_dir / "TestBox/2026-12.jsonl").read_text(encoding="utf-8")
+                self.assertNotIn("最近聊天记录", jsonl_text)
+                self.assertNotIn("[12-01 09:00]", jsonl_text)
+                self.assertIn("现在帮我写一个同步状态脚本", jsonl_text)
+            finally:
+                store.close()
+
 
 if __name__ == "__main__":
     unittest.main()
