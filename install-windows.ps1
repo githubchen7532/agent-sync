@@ -77,7 +77,7 @@ $RuleBlock = @"
 - 当用户发送「接力」「继续刚才的」「接力 <主题名或Thread ID>」或要求衔接其他 Agent（Codex / 正常版 Claude / Antigravity / 另一台设备）的进度时：
   1. 若已连接 `agent-sync` / `agent_sync` MCP，优先调用 `get_latest_context`（指定主题时传 `thread_query` 或 `thread_id`，否则不传参数读取最新活跃 Thread）；
   2. 或直接读取 `~/.local/share/agent-sync/latest-context.md`（或 `~/.local/share/agent-sync/events/threads/<thread_id>/handoff.md`）和 `~/.local/share/agent-sync/events/memory/global/MEMORY.md`；
-  3. 先用不超过 3 行确认当前进度，若上下文含 `Thread ID: t-...`，在首条确认回复末尾附上一行 `〔thread: t-...〕`（后台自动归入同一长期主题），再直接继续后续工作。
+  3. 先按时间正序列出该主题/会话最近 4~6 条聊天记录（格式：`- [MM-DD HH:MM] <agent>（我/助手）：<核心内容摘要>`，保留关键结论或待办），再用 2~3 行总结当前进度与下一步；若上下文含 `Thread ID: t-...`，在首条确认回复末尾附上一行 `〔thread: t-...〕`（后台自动归入同一长期主题），再直接继续后续工作。
 - 查找跨 Agent 历史时可调用 `search_history`（或运行 `agent-sync search`）；沉淀长期记忆时调用 `append_memory`（或运行 `agent-sync remember`）。
 "@
 
