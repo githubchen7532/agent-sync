@@ -420,6 +420,47 @@ class TestAgentSync(unittest.TestCase):
                 finally:
                     s.close()
 
+    def test_sync_git_auto_resolves_concurrent_handoff_conflict(self):
+        import subprocess
+        from agent_sync.git_sync import set_remote, sync_git
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            bare = root / "remote.git"
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(bare)], check=True, capture_output=True)
+
+            dev_a = root / "devA_events"
+            dev_b = root / "devB_events"
+            set_remote(dev_a, str(bare))
+            (dev_a / "Ubuntu").mkdir(parents=True, exist_ok=True)
+            (dev_a / "Ubuntu/2026-12.jsonl").write_text('{"event_id":"e1"}\n', encoding="utf-8")
+            (dev_a / "threads/t-1").mkdir(parents=True, exist_ok=True)
+            (dev_a / "threads/t-1/handoff.md").write_text("from Ubuntu v1\n", encoding="utf-8")
+            ok, msg = sync_git(dev_a, "Ubuntu")
+            self.assertTrue(ok, msg)
+
+            set_remote(dev_b, str(bare))
+            ok, msg = sync_git(dev_b, "WinPC")
+            self.assertTrue(ok, msg)
+
+            # Concurrent conflicting edits to derived handoff.md + separate device JSONL appends
+            (dev_a / "Ubuntu/2026-12.jsonl").write_text('{"event_id":"e1"}\n{"event_id":"e2"}\n', encoding="utf-8")
+            (dev_a / "threads/t-1/handoff.md").write_text("from Ubuntu v2\n", encoding="utf-8")
+            ok, msg = sync_git(dev_a, "Ubuntu")
+            self.assertTrue(ok, msg)
+
+            (dev_b / "WinPC").mkdir(parents=True, exist_ok=True)
+            (dev_b / "WinPC/2026-12.jsonl").write_text('{"event_id":"w1"}\n', encoding="utf-8")
+            (dev_b / "threads/t-1/handoff.md").write_text("from WinPC v2\n", encoding="utf-8")
+            ok, msg = sync_git(dev_b, "WinPC")
+            self.assertTrue(ok, msg)
+
+            # Ubuntu pulls WinPC's event cleanly
+            ok, msg = sync_git(dev_a, "Ubuntu")
+            self.assertTrue(ok, msg)
+            self.assertTrue((dev_a / "WinPC/2026-12.jsonl").is_file())
+            self.assertIn("w1", (dev_a / "WinPC/2026-12.jsonl").read_text(encoding="utf-8"))
+
 
 if __name__ == "__main__":
     unittest.main()

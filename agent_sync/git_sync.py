@@ -18,11 +18,17 @@ def _popen_kwargs() -> dict:
 
 
 def _run_git(repo: Path, *args: str, timeout: int = 45) -> subprocess.CompletedProcess:
+    env = os.environ.copy()
+    env.setdefault("GIT_TERMINAL_PROMPT", "0")
+    env["LC_MESSAGES"] = "C"
     return subprocess.run(
         [_git_bin(), "-C", str(repo), *args],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=timeout,
+        env=env,
         **_popen_kwargs(),
     )
 
@@ -34,14 +40,17 @@ def ensure_repo(events_dir: Path):
             [_git_bin(), "init", "-b", "main", str(events_dir)],
             check=True,
             capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
             **_popen_kwargs(),
         )
-        name_check = _run_git(events_dir, "config", "user.name")
-        if name_check.returncode != 0 or not name_check.stdout.strip():
-            _run_git(events_dir, "config", "user.name", "agent-sync")
-        email_check = _run_git(events_dir, "config", "user.email")
-        if email_check.returncode != 0 or not email_check.stdout.strip():
-            _run_git(events_dir, "config", "user.email", "agent-sync@local")
+    name_check = _run_git(events_dir, "config", "user.name")
+    if name_check.returncode != 0 or not name_check.stdout.strip():
+        _run_git(events_dir, "config", "user.name", "agent-sync")
+    email_check = _run_git(events_dir, "config", "user.email")
+    if email_check.returncode != 0 or not email_check.stdout.strip():
+        _run_git(events_dir, "config", "user.email", "agent-sync@local")
     gitignore = events_dir / ".gitignore"
     if not gitignore.exists():
         gitignore.write_text("*.tmp\n.DS_Store\n", encoding="utf-8")
@@ -85,12 +94,19 @@ def sync_git(events_dir: Path, device_id: str) -> Tuple[bool, str]:
     if fetch.returncode == 0:
         has_head = _run_git(events_dir, "rev-parse", "--verify", "HEAD").returncode == 0
         if has_head:
-            pull = _run_git(events_dir, "rebase", "origin/main")
+            pull = _run_git(events_dir, "rebase", "-X", "theirs", "origin/main")
             if pull.returncode != 0:
                 _run_git(events_dir, "rebase", "--abort")
-                return False, f"rebase failed: {(pull.stderr or pull.stdout).strip()}"
+                merge = _run_git(events_dir, "merge", "--no-edit", "-X", "ours", "origin/main")
+                if merge.returncode != 0:
+                    _run_git(events_dir, "merge", "--abort")
+                    return False, f"rebase/merge failed: {(pull.stderr or pull.stdout).strip()}"
         else:
             _run_git(events_dir, "checkout", "-B", "main", "origin/main")
+    else:
+        err = (fetch.stderr or fetch.stdout).strip()
+        if "couldn't find remote ref" not in err.lower() and "does not exist" not in err.lower():
+            return False, f"fetch failed: {err}"
 
     if _run_git(events_dir, "rev-parse", "--verify", "HEAD").returncode == 0:
         push = _run_git(events_dir, "push", "-u", "origin", "main")

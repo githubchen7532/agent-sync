@@ -122,7 +122,15 @@ if (-not $SkipAutostart) {
     Write-Host "[5/6] Registering silent background auto-sync task (AgentSyncDaemon) ..."
     $LauncherPy = Join-Path $RepoRoot "run_daemon.pyw"
     @"
-import sys
+import os, pathlib, sys
+os.environ["PYTHONUTF8"] = "1"
+log_path = pathlib.Path.home() / ".local/share/agent-sync/daemon.log"
+log_path.parent.mkdir(parents=True, exist_ok=True)
+if log_path.exists() and log_path.stat().st_size > 2 * 1024 * 1024:
+    log_path.write_text("", encoding="utf-8")
+log_fh = log_path.open("a", encoding="utf-8", errors="replace", buffering=1)
+sys.stdout = log_fh
+sys.stderr = log_fh
 sys.path.insert(0, r"$RepoRoot")
 from agent_sync.cli import main
 raise SystemExit(main(["run"]))
