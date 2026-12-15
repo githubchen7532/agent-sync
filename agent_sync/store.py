@@ -688,6 +688,7 @@ class SyncStore:
 
         # 3. Clean up Thread references (delete empty Threads, unlink purged sessions from multi-session ones)
         removed_threads = 0
+        removed_thread_ids: Set[str] = set()
         for t in self.threads.list(include_archived=True):
             changed = False
             for ag in list(t.native_sessions.keys()):
@@ -708,11 +709,12 @@ class SyncStore:
                     hdir = self.threads_dir / t.id
                     if hdir.is_dir():
                         shutil.rmtree(hdir, ignore_errors=True)
+                    removed_thread_ids.add(t.id)
                     removed_threads += 1
                 else:
                     self.threads.save(t, touch=False)
 
-        # 4. Delete purged vault/sessions/<agent>/*.md notes
+        # 4. Delete purged vault/sessions/<agent>/*.md and emptied vault/threads/*.md notes
         deleted_vault_notes = 0
         for ag, sid in target_set:
             agent_dir = self.vault_dir / "sessions" / ag
@@ -730,6 +732,17 @@ class SyncStore:
                             deleted_vault_notes += 1
                     except OSError:
                         pass
+
+        if removed_thread_ids:
+            threads_vdir = self.vault_dir / "threads"
+            if threads_vdir.is_dir():
+                for md in list(threads_vdir.glob("*.md")):
+                    if any(f"[{tid}].md" in md.name for tid in removed_thread_ids):
+                        try:
+                            md.unlink()
+                            deleted_vault_notes += 1
+                        except OSError:
+                            pass
 
         return {
             "purged_sessions": len(target_set),

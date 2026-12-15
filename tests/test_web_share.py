@@ -101,6 +101,15 @@ class TestWebShareImport(unittest.TestCase):
                 md = render_shared_markdown(conv2)
                 self.assertIn("# A*算法启发函数应用解析", md)
                 self.assertIn("## Turn 4 — Assistant", md)
+
+                # Purging the session must also delete its emptied vault/threads/*.md note
+                tid = r1["thread_id"]
+                thread_mds_before = [p for p in (store.vault_dir / "threads").glob("*.md") if f"[{tid}].md" in p.name]
+                self.assertEqual(len(thread_mds_before), 1)
+                purge_res = store.purge_sessions([(conv1.agent, conv1.share_id)])
+                self.assertEqual(purge_res["removed_threads"], 1)
+                thread_mds_after = [p for p in (store.vault_dir / "threads").glob("*.md") if f"[{tid}].md" in p.name]
+                self.assertEqual(thread_mds_after, [])
             finally:
                 store.close()
 
