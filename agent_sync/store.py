@@ -1,5 +1,5 @@
 """Conflict-free per-device JSONL event log + SQLite FTS5 + Obsidian Vault + Thread Handoff projections."""
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -27,6 +27,7 @@ DATA_DIR = HOME / ".local/share/agent-sync"
 EVENTS_DIR = DATA_DIR / "events"
 DB_PATH = DATA_DIR / "index.db"
 MAX_TEXT_CHARS = 4000
+MAX_WEB_SHARE_CHARS = 16000
 MAX_LIVE_EVENTS = 30
 MAX_LATEST_EVENTS = 20
 MAX_LIVE_ITEM_CHARS = 1200
@@ -279,6 +280,14 @@ def make_event_id(device: str, agent: str, session_id: str, line_no: int, ts: st
     h = hashlib.sha256()
     h.update(f"{device}|{agent}|{session_id}|{line_no}|{ts}|{role}|".encode("utf-8"))
     h.update(text[:256].encode("utf-8", errors="replace"))
+    return h.hexdigest()[:24]
+
+
+def make_web_share_event_id(agent: str, session_id: str, turn_index: int, role: str, text: str) -> str:
+    """Deterministic, device- and timestamp-independent event ID for web share imports."""
+    h = hashlib.sha256()
+    text_digest = hashlib.sha256(text.encode("utf-8", errors="replace")).hexdigest()[:16]
+    h.update(f"webshare|{agent}|{session_id}|{turn_index}|{role}|{text_digest}".encode("utf-8"))
     return h.hexdigest()[:24]
 
 
@@ -793,6 +802,193 @@ class SyncStore:
             self.conn.commit()
         return added, sorted(touched_projects), sorted(touched_sessions)
 
+    def save_session_title(self, agent: str, session_id: str, title: str) -> None:
+        """Persist a custom display title for ``(agent, session_id)`` in synced device metadata."""
+        cleaned = " ".join((title or "").split()).strip()
+        if not cleaned or not agent or not session_id:
+            return
+        meta_file = self.events_dir / self.device_id / "meta" / "sessions.jsonl"
+        records: List[dict] = []
+        updated = False
+        if meta_file.is_file():
+            for line in meta_file.read_text(encoding="utf-8", errors="replace").splitlines():
+                if not line.strip():
+                    continue
+                try:
+                    rec = json.loads(line)
+                except ValueError:
+                    continue
+                if rec.get("agent") == agent and rec.get("session_id") == session_id:
+                    rec["title"] = cleaned
+                    updated = True
+                records.append(rec)
+        if not updated:
+            records.append({"agent": agent, "session_id": session_id, "title": cleaned})
+        _atomic_write(meta_file, "\n".join(json.dumps(r, ensure_ascii=False) for r in records) + "\n")
+
+    def import_web_share(
+        self,
+        conv,
+        thread_ref: Optional[str] = None,
+        custom_title: Optional[str] = None,
+        pin: bool = False,
+    ) -> dict:
+        """Idempotently import a fetched public web share conversation into events, SQLite, Threads, and Vault."""
+        agent = str(conv.agent)
+        session_id = str(conv.share_id)
+        title = " ".join((custom_title or conv.title or session_id[:12]).split()).strip()
+
+        existing_last = self.conn.execute(
+            "SELECT MAX(ts) AS last_ts FROM events WHERE agent = ? AND session_id = ?",
+            (agent, session_id),
+        ).fetchone()
+        base_dt = datetime.now(timezone.utc)
+        if existing_last and existing_last["last_ts"]:
+            parsed_last = _parse_utc_to_local(existing_last["last_ts"])
+            if parsed_last is not None:
+                last_utc = parsed_last.astimezone(timezone.utc)
+                if last_utc >= base_dt:
+                    base_dt = last_utc + timedelta(seconds=1)
+        else:
+            base_dt = base_dt - timedelta(seconds=max(1, len(conv.turns)))
+
+        dev_dir = self.events_dir / self.device_id
+        dev_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
+        by_month: Dict[str, List[dict]] = {}
+        added = 0
+        skipped = 0
+
+        for idx, turn in enumerate(conv.turns, 1):
+            cleaned = redact_text(turn.text).strip()
+            if not cleaned:
+                continue
+            if len(cleaned) > MAX_WEB_SHARE_CHARS:
+                cleaned = cleaned[:MAX_WEB_SHARE_CHARS] + "\n... [truncated]"
+            eid = make_web_share_event_id(agent, session_id, idx, turn.role, cleaned)
+            ts = (base_dt + timedelta(seconds=idx)).strftime("%Y-%m-%dT%H:%M:%SZ")
+            event = {
+                "event_id": eid,
+                "ts": ts,
+                "device": self.device_id,
+                "agent": agent,
+                "session_id": session_id,
+                "project_key": "global",
+                "role": turn.role,
+                "text": cleaned,
+            }
+            if self._insert_event_row(event):
+                month = ts[:7]
+                by_month.setdefault(month, []).append(event)
+                added += 1
+            else:
+                skipped += 1
+
+        if added:
+            for month, evs in by_month.items():
+                log_file = dev_dir / f"{month}.jsonl"
+                with log_file.open("a", encoding="utf-8") as fh:
+                    for ev in evs:
+                        fh.write(json.dumps(ev, ensure_ascii=False) + "\n")
+            self.conn.commit()
+
+        self.save_session_title(agent, session_id, title)
+
+        # Bind to existing/requested Thread or auto-promote if pinned / major conversation
+        bound_thread: Optional[Thread] = self.threads.find_by_native(agent, session_id)
+        if thread_ref:
+            try:
+                target_t = self.threads.get(thread_ref)
+                if bound_thread is None or bound_thread.id != target_t.id:
+                    bound_thread = self.threads.bind_native(
+                        target_t.id,
+                        agent,
+                        session_id,
+                        device=self.device_id,
+                        reason="web_share_import",
+                        confidence="manual",
+                    )
+                else:
+                    bound_thread = target_t
+            except ThreadError:
+                # Create a new named Thread when the requested thread name does not exist yet
+                if bound_thread is None:
+                    row_span = self.conn.execute(
+                        "SELECT MIN(ts) AS first_ts, MAX(ts) AS last_ts FROM events WHERE agent = ? AND session_id = ?",
+                        (agent, session_id),
+                    ).fetchone()
+                    first_ts = (row_span["first_ts"] if row_span and row_span["first_ts"] else None) or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    last_ts = (row_span["last_ts"] if row_span and row_span["last_ts"] else None) or first_ts
+                    bound_thread = self.threads.new(
+                        name=thread_ref,
+                        created_at=first_ts,
+                        updated_at=last_ts,
+                        native_sessions={agent: [{"id": session_id, "device": self.device_id, "bound_at": first_ts}]},
+                        last_agent=agent,
+                        name_locked=True,
+                    )
+                    bound_thread = self.threads.set_pinned(bound_thread.id, True)
+        elif pin or len(conv.turns) >= MAJOR_THREAD_MIN_MSGS:
+            if bound_thread is None:
+                row_span = self.conn.execute(
+                    "SELECT MIN(ts) AS first_ts, MAX(ts) AS last_ts FROM events WHERE agent = ? AND session_id = ?",
+                    (agent, session_id),
+                ).fetchone()
+                first_ts = (row_span["first_ts"] if row_span and row_span["first_ts"] else None) or datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                last_ts = (row_span["last_ts"] if row_span and row_span["last_ts"] else None) or first_ts
+                bound_thread = self.threads.new(
+                    name=title,
+                    created_at=first_ts,
+                    updated_at=last_ts,
+                    native_sessions={agent: [{"id": session_id, "device": self.device_id, "bound_at": first_ts}]},
+                    last_agent=agent,
+                    name_locked=bool(custom_title),
+                )
+            if pin and bound_thread is not None and not bound_thread.pinned:
+                bound_thread = self.threads.set_pinned(bound_thread.id, True)
+
+        # Refresh Vault views for this session & optional thread
+        title_maps = {
+            "meta": self._load_session_titles(),
+            "agy": load_agy_custom_titles(),
+            "claude": load_claude_custom_titles(),
+            "codex": load_codex_index_titles(),
+        }
+        thread_link_map: Dict[Tuple[str, str], str] = {}
+        if bound_thread is not None:
+            children_map = self.threads.children_map()
+            by_id = {t.id: t for t in self.threads.list(include_archived=True)}
+            stem = self.refresh_thread_note(bound_thread, children_map=children_map, all_threads_by_id=by_id)
+            self.refresh_thread_handoff(bound_thread)
+            if stem:
+                thread_link_map[(agent, session_id)] = f"threads/{stem}"
+        self.refresh_session_note(agent, session_id, title_maps=title_maps, thread_link_map=thread_link_map)
+        self.refresh_vault_index()
+        self.refresh_timeline(title_maps=title_maps)
+        self.refresh_latest_context()
+
+        safe_sid = re.sub(r"[^A-Za-z0-9._-]+", "-", session_id)[:24]
+        short_sid = re.sub(r"[^A-Za-z0-9]+", "", session_id)[-8:] or safe_sid[:8]
+        session_note = ""
+        agent_dir = self.vault_dir / "sessions" / agent
+        if agent_dir.is_dir():
+            for md in agent_dir.glob("*.md"):
+                if f"[{short_sid}].md" in md.name:
+                    session_note = str(md)
+                    break
+
+        return {
+            "agent": agent,
+            "share_id": session_id,
+            "source_url": conv.final_url,
+            "title": title,
+            "total_turns": len(conv.turns),
+            "added": added,
+            "skipped": skipped,
+            "thread_id": bound_thread.id if bound_thread else None,
+            "thread_name": bound_thread.name if bound_thread else None,
+            "session_note": session_note,
+        }
+
     def ingest_event_files(self) -> Tuple[int, List[str], List[Tuple[str, str]]]:
         """Import any new events from all device directories (e.g. after git pull)."""
         added = 0
@@ -1294,7 +1490,8 @@ class SyncStore:
         if child_links:
             lines.append(f"> **衍生分支主题**：{' · '.join(child_links)}")
         lines.extend(["", "---", ""])
-        lines.extend(self._render_turns_markdown(rows, max_chars=MAX_TEXT_CHARS, show_agent_switches=True))
+        max_c = MAX_WEB_SHARE_CHARS if any(a.endswith("-web") for a in agents_ordered) else MAX_TEXT_CHARS
+        lines.extend(self._render_turns_markdown(rows, max_chars=max_c, show_agent_switches=True))
         _atomic_write(note_path, "\n".join(lines).rstrip() + "\n")
         return stem
 
@@ -1605,7 +1802,8 @@ class SyncStore:
         if thread_stem:
             lines.append(f"- **所属长期主题**：[[{thread_stem}]]")
         lines.append("")
-        lines.extend(self._render_turns_markdown(rows, max_chars=MAX_TEXT_CHARS))
+        max_c = MAX_WEB_SHARE_CHARS if agent.endswith("-web") else MAX_TEXT_CHARS
+        lines.extend(self._render_turns_markdown(rows, max_chars=max_c))
         _atomic_write(note_path, "\n".join(lines).rstrip() + "\n")
 
     def refresh_vault_index(self, rendered_threads: Optional[List[Tuple[Thread, str, int]]] = None):

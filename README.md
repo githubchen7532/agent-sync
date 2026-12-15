@@ -74,6 +74,7 @@ agent-sync search "关键词"                        # 全文 FTS5 搜索历史�
 agent-sync tail -n 20                             # 查看最近 20 条跨 Agent 对话
 agent-sync pack [--thread <主题>]                 # 复制接力上下文到剪贴板（用于网页版）
 agent-sync remember "一条长期经验"                 # 写入跨设备长期记忆 MEMORY.md
+agent-sync import-url <公开分享链接> [--thread <主题>] [--pin]  # 匿名无头浏览器导入 Gemini / ChatGPT / Claude 公开分享对话（按 share_id 自动去重）
 
 # 可选：离线将 Antigravity CLI 历史会话导入 Antigravity Desktop 左侧栏（需先完全退出两者，自带备份与 --restore 回滚）
 python3 scripts/migrate_agy_cli_to_desktop.py --dry-run

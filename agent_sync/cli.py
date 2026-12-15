@@ -13,6 +13,7 @@ from .mcp_server import serve_stdio
 from .stitcher import apply_stitch_groups, render_candidates_markdown, scan_stitch_candidates
 from .store import SyncStore, _atomic_write, canonical_project_key
 from .threads import ThreadError
+from .web_share import WebShareError, fetch_shared_conversation, render_shared_markdown
 
 
 def _resolve_project_filter(raw: str) -> str:
@@ -158,6 +159,20 @@ def main(argv=None):
     p_remote = sub.add_parser("init-remote", help="Attach a private Git repository for cross-device sync")
     p_remote.add_argument("url", help="Private Git repository URL (HTTPS or SSH)")
 
+    p_import_url = sub.add_parser(
+        "import-url",
+        help="Import a public AI web share URL (Gemini / ChatGPT / Claude) into agent-sync & Obsidian",
+    )
+    p_import_url.add_argument("url", help="Public share URL (e.g. https://share.gemini.google/...)")
+    p_import_url.add_argument("--thread", help="Bind imported conversation to an existing (or new) Thread ID / name")
+    p_import_url.add_argument("--title", help="Optional custom title override")
+    p_import_url.add_argument("--pin", action="store_true", help="Pin into long-term vault/threads/")
+    p_import_url.add_argument("--no-git", action="store_true", help="Skip Git remote pull/push after import")
+    p_import_url.add_argument("--browser", help="Optional explicit Chromium/Edge/Chrome executable path")
+    p_import_url.add_argument("--timeout", type=float, default=45.0, help="Page render timeout in seconds (default: 45)")
+    p_import_url.add_argument("--dump-markdown", type=Path, help="Also save the clean fetched conversation Markdown to a file")
+    p_import_url.add_argument("--json", action="store_true", help="Output result as JSON")
+
     # Cross-agent stitching commands (preview-first!)
     p_stitch = sub.add_parser("stitch", help="Discover and manage cross-agent continuation candidates")
     stitch_sub = p_stitch.add_subparsers(dest="stitch_cmd", required=True)
@@ -287,6 +302,44 @@ def main(argv=None):
             store.rebuild_vault()
             print(f"Remote configured & synced: {args.url} (pulled {remote_added} remote events)")
             return 0
+        if args.cmd == "import-url":
+            try:
+                conv = fetch_shared_conversation(
+                    args.url,
+                    timeout=args.timeout,
+                    browser_path=args.browser,
+                )
+                if args.dump_markdown:
+                    _atomic_write(args.dump_markdown.expanduser(), render_shared_markdown(conv))
+                res = store.import_web_share(
+                    conv,
+                    thread_ref=args.thread,
+                    custom_title=args.title,
+                    pin=args.pin,
+                )
+            except (WebShareError, ThreadError) as exc:
+                print(f"Error: {exc}", file=sys.stderr)
+                return 1
+            git_ok, git_msg = (True, "skipped")
+            if not args.no_git:
+                git_ok, git_msg = sync_git(store.events_dir, store.device_id)
+            res["git_ok"] = git_ok
+            res["git_msg"] = git_msg
+            if args.dump_markdown:
+                res["dumped_markdown"] = str(args.dump_markdown.expanduser())
+            if args.json:
+                print(json.dumps(res, ensure_ascii=False, indent=2))
+            else:
+                print(f"Imported [{res['agent']}] {res['title']} ({res['share_id']})")
+                print(f"  Turns fetched : {res['total_turns']} (added: {res['added']}, skipped duplicates: {res['skipped']})")
+                if res.get("thread_id"):
+                    print(f"  Thread        : {res['thread_id']} ({res['thread_name']})")
+                if res.get("session_note"):
+                    print(f"  Obsidian Note : {res['session_note']}")
+                if res.get("dumped_markdown"):
+                    print(f"  Markdown Dump : {res['dumped_markdown']}")
+                print(f"  Git Sync      : {git_ok} ({git_msg})")
+            return 0 if git_ok else 1
         if args.cmd == "stitch":
             cand_json_path = store.data_dir / "stitch-candidates.json"
             cand_md_path = store.vault_dir / "stitch-candidates.md"
