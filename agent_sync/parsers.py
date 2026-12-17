@@ -74,6 +74,28 @@ def read_active_iso_workspace(mode: str) -> Optional[str]:
     return None
 
 
+CLAUDE_NOISE_PREFIXES = (
+    "<command-name>",
+    "<local-command-stdout>",
+    "<local-command-caveat>",
+    "<system-reminder>",
+    "<task-notification>",
+)
+
+CLAUDE_NOISE_EXACT = {
+    "No response requested.",
+}
+
+
+def is_claude_noise_text(text: str) -> bool:
+    stripped = (text or "").lstrip()
+    if not stripped:
+        return True
+    if stripped.strip() in CLAUDE_NOISE_EXACT:
+        return True
+    return any(stripped.startswith(prefix) for prefix in CLAUDE_NOISE_PREFIXES)
+
+
 def _extract_claude_text(content) -> str:
     if isinstance(content, str):
         return content.strip()
@@ -109,8 +131,8 @@ def parse_claude_line(
     text = _extract_claude_text(msg.get("content"))
     if not text:
         return None
-    # Skip local command XML noise
-    if text.startswith("<command-name>") or text.startswith("<local-command-stdout>"):
+    # Skip local command XML and internal Claude system-reminder / notification noise
+    if is_claude_noise_text(text):
         return None
     sid = str(obj.get("sessionId") or session_id)
     cwd = obj.get("cwd")

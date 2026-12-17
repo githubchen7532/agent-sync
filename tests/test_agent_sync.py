@@ -461,6 +461,68 @@ class TestAgentSync(unittest.TestCase):
             self.assertTrue((dev_a / "WinPC/2026-12.jsonl").is_file())
             self.assertIn("w1", (dev_a / "WinPC/2026-12.jsonl").read_text(encoding="utf-8"))
 
+    def test_claude_noise_filter_and_same_agent_fork_dedup(self):
+        from agent_sync.parsers import is_claude_noise_text, parse_claude_line
+        from agent_sync.store import deduplicate_thread_rows
+
+        self.assertTrue(is_claude_noise_text("<local-command-caveat>The command below...</local-command-caveat>"))
+        self.assertTrue(is_claude_noise_text("<system-reminder>\nThe user named this session \"vio\"."))
+        self.assertTrue(is_claude_noise_text("<task-notification><task-id>abc</task-id>"))
+        self.assertTrue(is_claude_noise_text("No response requested."))
+        self.assertFalse(is_claude_noise_text("正常对话内容"))
+
+        cwds = {}
+        self.assertIsNone(
+            parse_claude_line(
+                {"type": "user", "message": {"content": "<system-reminder>renamed</system-reminder>"}, "timestamp": "2026-12-15T03:00:00Z"},
+                "claude-host", "s1", "host", "f.jsonl", 1, 0.0, cwds,
+            )
+        )
+
+        rows = [
+            {"agent": "claude-host", "session_id": "s1", "ts": "2026-12-15T02:50:00Z", "role": "user", "text": "回到昨天的起飞降落"},
+            # Same-agent fork copy with identical timestamp/role/text in new session_id -> should dedup
+            {"agent": "claude-host", "session_id": "s2", "ts": "2026-12-15T02:50:00Z", "role": "user", "text": "回到昨天的起飞降落"},
+            # Same text at a different timestamp -> must keep
+            {"agent": "claude-host", "session_id": "s2", "ts": "2026-12-15T03:10:00Z", "role": "user", "text": "回到昨天的起飞降落"},
+            # Claude internal noise already stored in older events -> should be filtered out
+            {"agent": "claude-host", "session_id": "s2", "ts": "2026-12-15T03:11:00Z", "role": "user", "text": "<system-reminder>The user named this session</system-reminder>"},
+            {"agent": "claude-host", "session_id": "s2", "ts": "2026-12-15T03:11:01Z", "role": "assistant", "text": "No response requested."},
+        ]
+        deduped = deduplicate_thread_rows(rows)
+        self.assertEqual(len(deduped), 2)
+        self.assertEqual([r["ts"] for r in deduped], ["2026-12-15T02:50:00Z", "2026-12-15T03:10:00Z"])
+
+    def test_claude_fork_handoff_tag_creates_child_thread_and_respects_detached(self):
+        from agent_sync.parsers import RawMessage
+
+        with tempfile.TemporaryDirectory() as tmp:
+            s = SyncStore(Path(tmp), device_id="Ubuntu")
+            try:
+                parent = s.threads.new(name="vovio", name_locked=True)
+                # Parent Claude session binds to `vovio` via genuine handoff_tag at ts1
+                ts1 = "2026-12-12T02:21:31Z"
+                s.append_local_messages([
+                    RawMessage("claude-host", "parent-sid", ts1, "assistant", f"已接力 vovio\n\n〔thread: {parent.id}〕", "/tmp"),
+                ])
+                self.assertEqual(s.threads.find_by_native("claude-host", "parent-sid").id, parent.id)
+
+                # Forked Claude session copies the exact same old handoff_tag at ts1 -> must spawn a child Thread
+                s.append_local_messages([
+                    RawMessage("claude-host", "fork-sid-1", ts1, "assistant", f"已接力 vovio\n\n〔thread: {parent.id}〕", "/tmp"),
+                    RawMessage("claude-host", "fork-sid-1", "2026-12-15T06:00:00Z", "user", "开始讨论新分支", "/tmp"),
+                ])
+                fork_thread = s.threads.find_by_native("claude-host", "fork-sid-1")
+                self.assertIsNotNone(fork_thread)
+                self.assertNotEqual(fork_thread.id, parent.id)
+                self.assertEqual(fork_thread.parent_thread_id, parent.id)
+
+                # Re-running process_thread_tags must NEVER pull the child thread back into parent
+                s.process_thread_tags([("claude-host", "fork-sid-1")])
+                self.assertEqual(s.threads.find_by_native("claude-host", "fork-sid-1").id, fork_thread.id)
+            finally:
+                s.close()
+
 
 if __name__ == "__main__":
     unittest.main()

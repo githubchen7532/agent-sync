@@ -12,7 +12,7 @@ import subprocess
 from typing import Dict, Iterable, List, Optional, Set, Tuple
 
 from .git_sync import _git_bin, _popen_kwargs
-from .parsers import RawMessage
+from .parsers import RawMessage, is_claude_noise_text
 from .redactor import redact_text
 from .stitcher import (
     load_agy_custom_titles,
@@ -332,24 +332,35 @@ def _norm_turn_sig(text: str) -> str:
 
 
 def deduplicate_thread_rows(rows: List[dict]) -> List[dict]:
-    """Remove exact same-session duplicates and cross-agent Codex-import overlap turns."""
+    """Remove Claude internal noise, same-session/same-agent fork duplicates, and cross-agent overlap turns."""
     out: List[dict] = []
     seen_exact = set()
+    seen_same_agent = set()
     # Track (role, norm_160) -> set of agents that already emitted it
     seen_cross: Dict[Tuple[str, str], Set[str]] = {}
     for r in rows:
-        exact_sig = (r["agent"], r["session_id"], r["ts"], r["role"], r["text"][:200])
+        agent = r["agent"]
+        text = r["text"]
+        if isinstance(agent, str) and agent.startswith("claude") and is_claude_noise_text(text):
+            continue
+        exact_sig = (agent, r["session_id"], r["ts"], r["role"], text[:200])
         if exact_sig in seen_exact:
             continue
         seen_exact.add(exact_sig)
 
-        norm = _norm_turn_sig(r["text"])
+        norm = _norm_turn_sig(text)
+        # Same-agent forked sessions copy identical pre-fork history with exact same (ts, role, text)
+        same_agent_sig = (agent, r["ts"], r["role"], norm)
+        if same_agent_sig in seen_same_agent:
+            continue
+        seen_same_agent.add(same_agent_sig)
+
         cross_key = (r["role"], norm)
         prev_agents = seen_cross.get(cross_key)
         # Skip cross-agent duplicate copy when text is substantive (>= 16 chars)
-        if len(norm) >= 16 and prev_agents and r["agent"] not in prev_agents:
+        if len(norm) >= 16 and prev_agents and agent not in prev_agents:
             continue
-        seen_cross.setdefault(cross_key, set()).add(r["agent"])
+        seen_cross.setdefault(cross_key, set()).add(agent)
         out.append(r)
     return out
 
@@ -1109,6 +1120,27 @@ class SyncStore:
 
         return found[:8]
 
+    def _is_forked_handoff_tag(self, target: Thread, agent: str, sid: str, ts: str) -> bool:
+        """Detect a `claude --fork-session` copy carrying its parent session's old `〔thread: ...〕` tag."""
+        if not agent.startswith("claude") or not ts:
+            return False
+        other_sids = [
+            str(e.get("id") or "")
+            for e in target.native_sessions.get(agent, [])
+            if str(e.get("id") or "") and str(e.get("id") or "") != sid
+        ]
+        if not other_sids:
+            return False
+        for e in target.native_sessions.get(agent, []):
+            if str(e.get("id") or "") != sid and str(e.get("bound_at") or "") == ts:
+                return True
+        placeholders = ",".join("?" for _ in other_sids)
+        row = self.conn.execute(
+            f"SELECT 1 FROM events WHERE agent = ? AND ts = ? AND session_id IN ({placeholders}) LIMIT 1",
+            (agent, ts, *other_sids),
+        ).fetchone()
+        return row is not None
+
     def _bind_session_by_thread_tag(
         self,
         agent: str,
@@ -1117,13 +1149,34 @@ class SyncStore:
         ts: str,
         tid: str,
     ) -> Optional[str]:
-        """Bind (agent, sid) to Thread `tid` if valid; returns `tid` when a new binding/merge occurred."""
+        """Bind (agent, sid) to Thread `tid` if valid; fork copies spawn a linked child Thread instead."""
         try:
             t = self.threads.get(tid)
         except ThreadError:
             return None
         owner = self.threads.find_by_native(agent, sid)
         if owner is None:
+            if self._is_forked_handoff_tag(t, agent, sid, ts):
+                custom_title = load_claude_custom_titles().get(sid, "").strip()
+                if custom_title and custom_title.casefold() != t.name.casefold():
+                    child_name = custom_title
+                    lock_name = True
+                else:
+                    child_name = f"{t.name} (分支 {sid[:6]})"
+                    lock_name = False
+                child = self.threads.new(
+                    name=child_name,
+                    created_at=ts,
+                    updated_at=ts,
+                    native_sessions={agent: [{"id": sid, "device": device, "bound_at": ts}]},
+                    last_agent=agent,
+                    parent_thread_id=t.id,
+                    name_locked=lock_name,
+                )
+                wss = self.extract_session_workspaces(agent, sid)
+                if wss:
+                    self.threads.add_workspaces(child.id, wss)
+                return child.id
             self.threads.bind_native(
                 t.id,
                 agent,
@@ -1141,6 +1194,13 @@ class SyncStore:
                 sync_codex_thread_name(sid, t.name)
             return t.id
         if owner.id != t.id and owner.session_count() == 1:
+            # Never pull an explicitly detached/child or user-named branch back into its parent thread
+            if owner.parent_thread_id == t.id or owner.name_locked:
+                return None
+            if self._is_forked_handoff_tag(t, agent, sid, ts):
+                if not owner.parent_thread_id:
+                    self.threads.set_parent(owner.id, t.id)
+                return None
             self.threads.merge(t.id, [owner.id], reason="handoff_tag", confidence="high")
             if agent == "codex":
                 sync_codex_thread_name(sid, t.name)
@@ -1722,11 +1782,15 @@ class SyncStore:
         rows = []
         seen_turns = set()
         for r in raw_rows:
+            if agent.startswith("claude") and is_claude_noise_text(r["text"]):
+                continue
             sig = (r["ts"], r["role"], r["text"][:200])
             if sig in seen_turns:
                 continue
             seen_turns.add(sig)
             rows.append(r)
+        if not rows:
+            return
         first = rows[0]
         last = rows[-1]
         date_prefix = format_local_date(first["ts"])
